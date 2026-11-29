@@ -19,7 +19,7 @@ I wrote this for my UGREEN NASync DXP4800 GT, which runs UGOS Pro from its built
 
 The NAND flash in eMMC wears with each program/erase cycle. Redirecting recurring log writes reduces that wear and can help the eMMC last longer. The benefit depends on how much of the NAS's eMMC write workload comes from those logs. [KIOXIA technical brief on flash endurance](https://americas.kioxia.com/content/dam/kioxia/en-us/business/memory/mlc-nand/asset/KIOXIA_TBW_WAF_NAND_Endurance_Technical_Brief.pdf)
 
-On one heavily loaded DXP2800 running UGOS Pro, kernel tracing attributed most writes on the eMMC system partition to the persistent systemd journal. Keeping the journal in RAM sharply reduced those writes on that unit, while plain-text logs continued to be written. [UGOS Pro measurements reported to systemd](https://github.com/systemd/systemd/issues/40262)
+On one heavily loaded DXP2800 running UGOS Pro, kernel tracing attributed most writes on the eMMC system partition to the persistent systemd journal. Keeping the journal in RAM sharply reduced those writes on that unit, while plain-text logs continued to be written. [Original DXP2800 report on Reddit](https://www.reddit.com/r/UgreenNASync/comments/1wt9kmg/the_soldered_boot_emmc_in_base_dxp_models_can/) · [UGOS Pro measurements reported to systemd](https://github.com/systemd/systemd/issues/40262)
 
 UGOS still writes to eMMC, and file logs can land there during boot before the selected volume is ready.
 
