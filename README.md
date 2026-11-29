@@ -4,7 +4,7 @@ Redirect UGOS Pro log writes to a storage volume or restore default eMMC logging
 
 ## What it does
 
-The script uses bind mounts so programs opening either log path use the selected volume once the mounts are active. It copies the directory layout and metadata and creates empty placeholders for log files missing from the destination. Earlier log contents stay where they were written. An active bind mount hides the original directory's contents at the system log path.
+The script uses bind mounts so programs opening either log path use the selected volume once the mounts are active. It copies the directory layout, ownership, permissions, modification times, and supported ACLs and extended attributes. It creates empty placeholders for log files missing from the destination. Earlier log contents stay where they were written. An active bind mount hides the original directory's contents at the system log path.
 
 | UGOS Pro log path | Location on the selected volume |
 | --- | --- |
@@ -34,7 +34,7 @@ UGOS still writes to eMMC, and file logs can land there during boot before the s
 
 3. Enter the number for a mounted, writable Btrfs or ext4 volume under `/volume*`, choose **Default eMMC** to return file logging to eMMC, or choose **Cancel** to exit. Reboot when the script prompts you to apply a volume switch or return to eMMC.
 
-The volume root and its `system-logs` directory must be owned by root, with write access restricted to root. `system-logs` and its `var-log` and `ugreen-log` subdirectories must be ordinary directories. The installer rejects symlinks and separate mounts at those paths.
+The volume root and its `system-logs` directory must be owned by root, with write access restricted to root. `system-logs` and its `var-log` and `ugreen-log` subdirectories must be ordinary directories. The installer rejects symlinks and separate mounts at those paths. Keep both the original and destination log directories free of nested mounts.
 
 The installer uses GNU `cp` to prepare the log directories. On GNU coreutils 9.2, it also uses GNU `tar` to preserve directory metadata.
 
@@ -46,7 +46,7 @@ Run the installer again and choose **Default eMMC**. It removes the project's mo
 
 ### Verify the log mounts
 
-Once the volume is mounted, wait for the helper to report that both bind mounts are verified in the current boot's journal. The timer retries every five minutes if the volume comes up late. Run the following with your selected path in `volume`. In `findmnt` output, `SOURCE` typically shows the filesystem device followed by the bind root in brackets, for example `/dev/sda1[/system-logs/var-log]`. The two lines from each `stat` command should have matching device and inode numbers.
+Once the volume is mounted, wait for the helper to report that both bind mounts are verified in the current boot's journal. The timer retries every five minutes if the volume comes up late. Run the following with your selected path in `volume`. In `findmnt` output, `SOURCE` typically shows the filesystem device followed by the bind root in brackets, for example `/dev/sda1[/system-logs/var-log]`. Both mounts should show `rw` in `OPTIONS`. The two lines from each `stat` command should have matching device and inode numbers.
 
 ```bash
 volume=/volume1

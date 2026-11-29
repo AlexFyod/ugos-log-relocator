@@ -35,10 +35,11 @@ fail() { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 # Detect rsyslog during startup as well as after it has signalled readiness.
 rsyslog_running() {
     local state
-    state=$(systemctl show --property=ActiveState --value rsyslog.service) || return 1
+    state=$(systemctl show --property=ActiveState --value rsyslog.service) || return 2
     case $state in
         active|reloading|activating) return 0 ;;
-        *) return 1 ;;
+        inactive|failed|deactivating|maintenance) return 1 ;;
+        *) return 2 ;;
     esac
 }
 
@@ -57,7 +58,10 @@ volume_uuid() {
     metadata=$(findmnt -rn -M "$path" -o ID,FSTYPE,UUID,OPTIONS) || return 1
     [[ $metadata != *$'\n'* ]] || return 1
     read -r mount_id fs uuid options <<< "$metadata"
-    [[ -z $pinned_id || $mount_id == "$pinned_id" ]] || return 1
+    if [[ -n $pinned_id ]]; then
+        # The selected path must still reach the pinned mount after findmnt returns.
+        [[ $mount_id == "$pinned_id" && $(fd_mount_id 3 3< "$path") == "$pinned_id" ]] || return 1
+    fi
     [[ $fs == btrfs || $fs == ext4 ]] || return 1
     [[ -n $uuid && ,$options, == *,rw,* ]] || return 1
     printf '%s\n' "$uuid"
@@ -123,6 +127,34 @@ same_directory() {
         dst_id=$(stat -Lc '%d:%i' -- "$2") && [[ $src_id == "$dst_id" ]]
 }
 
+# Verify that an exact, unstacked mount allows writes through its target.
+writable_mount() {
+    local options
+    options=$(findmnt -rn -M "$1" -o OPTIONS) || return 1
+    [[ $options != *$'\n'* && ,$options, == *,rw,* && ,$options, != *,ro,* ]]
+}
+
+# Refuse to copy into or cover separate mounts below either log tree.
+check_nested_log_mounts() {
+    local log_root=$1 pair source destination table target path
+    local -a paths=()
+    for pair in "${LOG_PAIRS[@]}"; do
+        source=$(readlink -m -- "${pair%%:*}") || fail "Could not resolve ${pair%%:*}."
+        destination=$(readlink -m -- "$log_root/${pair#*:}") || fail "Could not resolve $log_root/${pair#*:}."
+        paths+=("$source" "$destination")
+    done
+    table=$(findmnt -rn -o TARGET) || fail 'Could not read the mount table.'
+    while IFS= read -r target; do
+        # Raw findmnt output hex-escapes spaces, backslashes and other unsafe bytes.
+        printf -v target '%b' "$target"
+        for path in "${paths[@]}"; do
+            if [[ $target == "$path/"* ]]; then
+                fail "Separate mount at $target is below log directory $path."
+            fi
+        done
+    done <<< "$table"
+}
+
 # Return the ID and directory identity of an exact, unstacked mount.
 mount_identity() {
     local id directory_id
@@ -186,6 +218,7 @@ inspect_mounts() {
         [[ -z $VOLUME || -d $src ]] || fail "Missing source directory: $src"
         mountpoint -q -- "$src" || continue
         if [[ -n $VOLUME ]] && same_directory "$src" "$LOG_ROOT/$suffix" 2>/dev/null; then
+            writable_mount "$src" || fail "Existing log mount at $src is read-only or stacked."
             continue
         fi
         if managed_mount "$src" "$suffix"; then
@@ -212,7 +245,15 @@ JOURNAL
 
 # Check for a regular drop-in with settings that exactly match the installer's.
 owns_journal_settings() {
-    [[ -f $JOURNAL_FILE && ! -L $JOURNAL_FILE ]] && cmp -s -- "$JOURNAL_FILE" <(journal_settings)
+    local file=${1:-$JOURNAL_FILE}
+    [[ -f $file && ! -L $file ]] && cmp -s -- "$file" <(journal_settings)
+}
+
+# Allow a new journal drop-in or the installer's unchanged content.
+check_journal_settings() {
+    if [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]]; then
+        owns_journal_settings || fail "Existing journal drop-in has custom settings: $JOURNAL_FILE"
+    fi
 }
 
 # Stop the installer's timer and service if installed.
@@ -265,6 +306,49 @@ backup_runtime() {
     RUNTIME_BACKED_UP=1
 }
 
+# Apply the staged drop-in after checking the file at the point of replacement.
+install_journal_settings() {
+    local saved="$WORK_DIR/previous/${JOURNAL_FILE##*/}"
+    check_journal_settings
+    backup_files "$JOURNAL_FILE"
+    if [[ -e $saved ]] && ! owns_journal_settings "$saved"; then
+        fail "Journal settings changed during setup: $JOURNAL_FILE"
+    fi
+    check_journal_settings
+    JOURNAL_ACTION=install
+    replace_config "$staged/${JOURNAL_FILE##*/}" "$JOURNAL_FILE" 644
+}
+
+# Remove the drop-in only while it still matches the installer's copy.
+remove_journal_settings() {
+    local saved="$WORK_DIR/previous/${JOURNAL_FILE##*/}"
+    owns_journal_settings || return 0
+    backup_files "$JOURNAL_FILE"
+    owns_journal_settings "$saved" && owns_journal_settings || return 0
+    JOURNAL_ACTION=remove
+    rm -f -- "$JOURNAL_FILE"
+}
+
+# Undo this transaction's journal change while preserving subsequent edits.
+rollback_journal_settings() {
+    local saved="$WORK_DIR/previous/${JOURNAL_FILE##*/}"
+    [[ -n $JOURNAL_ACTION ]] || return 0
+    if [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]]; then
+        if [[ $JOURNAL_ACTION == remove ]] || ! owns_journal_settings; then
+            warn "Preserving journal settings updated during this run at $JOURNAL_FILE."
+            return 0
+        fi
+    elif [[ $JOURNAL_ACTION == install ]]; then
+        # Atomic replacement never leaves an absent path after writing the drop-in.
+        return 0
+    fi
+    if [[ -f $saved ]]; then
+        replace_config "$saved" "$JOURNAL_FILE"
+    else
+        rm -f -- "$JOURNAL_FILE"
+    fi
+}
+
 # Undo binds introduced by this activation, leaving pre-existing mounts in place.
 rollback_activation_mounts() {
     local pair src expected index failed=0
@@ -313,6 +397,7 @@ rollback_configuration() {
             rm -f -- "$file" || failed=1
         fi
     done
+    rollback_journal_settings || failed=1
     systemctl daemon-reload || failed=1
     if (( TIMER_ENABLE_CHANGED )); then
         case $OLD_TIMER_ENABLED in
@@ -354,6 +439,7 @@ stage_configuration() {
     CONFIG_IN_PROGRESS=0
     RUNTIME_BACKED_UP=0
     TIMER_ENABLE_CHANGED=0
+    JOURNAL_ACTION=
     JOURNAL_RESTARTED=0
     OLD_RSYSLOG_ACTIVE=0
     RSYSLOG_STOPPED=0
@@ -369,9 +455,6 @@ restore_emmc() {
     # Existing binds disappear at reboot, after services release their log files.
     if [[ -e $TIMER_FILE || -e $SERVICE_FILE || -e $MOUNT_SCRIPT || -e $UUID_FILE ]] || owns_journal_settings; then
         CONFIG_FILES=("$TIMER_FILE" "$SERVICE_FILE" "$MOUNT_SCRIPT" "$UUID_FILE")
-        if owns_journal_settings; then
-            CONFIG_FILES+=("$JOURNAL_FILE")
-        fi
         stage_configuration
         backup_configuration
         CONFIG_IN_PROGRESS=1
@@ -386,6 +469,7 @@ restore_emmc() {
             systemctl disable "${TIMER_FILE##*/}"
         fi
         rm -f -- "${CONFIG_FILES[@]}"
+        remove_journal_settings
         systemctl daemon-reload
         CONFIG_IN_PROGRESS=0
         rm -f -- "$RSYSLOG_PENDING" "$STALE_WRITERS" || warn 'Could not clear the runtime log status.'
@@ -450,9 +534,7 @@ fi
 
 [[ $(volume_uuid "$VOLUME") == "$VOLUME_UUID" ]] || fail "The mounted filesystem at $VOLUME changed. Select the volume again."
 trusted_parent "$VOLUME" || fail "$VOLUME must be owned by root and writable only by root."
-if [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]]; then
-    owns_journal_settings || fail "Existing journal drop-in has custom settings: $JOURNAL_FILE"
-fi
+check_journal_settings
 for path in "$LOG_ROOT" "$LOG_ROOT/ugreen-log" "$LOG_ROOT/var-log"; do
     log_directory_ok "$path" || fail "Expected a regular directory at $path."
 done
@@ -515,6 +597,7 @@ prepare_dir() {
     for path in system-logs system-logs/ugreen-log system-logs/var-log; do
         log_directory_ok "$path" || fail "Expected a regular directory at $VOLUME/$path."
     done
+    check_nested_log_mounts "/proc/self/fd/$volume_fd/system-logs"
     mkdir -p -- system-logs
     trusted_parent system-logs || fail "$LOG_ROOT must be owned by root and writable only by root."
     for pair in "${LOG_PAIRS[@]}"; do
@@ -526,14 +609,15 @@ prepare_dir() {
 # Stage the helper and UUID. The helper keeps the source filesystem pinned
 # while it checks the UUID and binds both log directories.
 stage_configuration
-CONFIG_FILES=("$MOUNT_SCRIPT" "$UUID_FILE" "$SERVICE_FILE" "$TIMER_FILE" "$JOURNAL_FILE")
+CONFIG_FILES=("$MOUNT_SCRIPT" "$UUID_FILE" "$SERVICE_FILE" "$TIMER_FILE")
 staged="$WORK_DIR/staged"
 {
     printf '#!/usr/bin/env bash\nset -euo pipefail\numask 077\nVOLUME=%q\n' "$VOLUME"
     printf 'UUID_FILE=%q\nRSYSLOG_PENDING=%q\nSTALE_WRITERS=%q\nMOUNT_RECORD=%q\n' \
         "$UUID_FILE" "$RSYSLOG_PENDING" "$STALE_WRITERS" "$MOUNT_RECORD"
     declare -p LOG_PAIRS
-    declare -f volume_uuid fd_mount_id log_directory_ok trusted_parent same_directory mount_identity record_mounts rsyslog_running warn fail
+    declare -f volume_uuid fd_mount_id log_directory_ok trusted_parent same_directory writable_mount check_nested_log_mounts \
+        mount_identity record_mounts rsyslog_running warn fail
     cat <<'MOUNT_HELPER'
 if [[ ! -s "$UUID_FILE" ]]; then
     fail 'Volume UUID configuration is missing.'
@@ -583,6 +667,7 @@ prepare_bind() {
 
     if mountpoint -q -- "$src"; then
         same_directory "$src" "${sources[$src]}" || fail "Unexpected mount at $src."
+        writable_mount "$src" || fail "Existing log mount at $src is read-only or stacked."
         original=${src%/*}
     else
         original=$src
@@ -624,6 +709,18 @@ check_open_log_files() {
     fi
 }
 
+# Schedule a reopen for a running service and distinguish an unavailable status.
+schedule_rsyslog_restart() {
+    local status=0
+    rsyslog_running || status=$?
+    case $status in
+        0) : > "$RSYSLOG_PENDING" ;;
+        1) return 0 ;;
+        *) fail 'Could not query rsyslog status.' ;;
+    esac
+}
+
+check_nested_log_mounts "$LOG_ROOT"
 for pair in "${LOG_PAIRS[@]}"; do
     prepare_bind "${pair%%:*}" "${pair#*:}"
 done
@@ -631,8 +728,8 @@ done
 trap 'rollback_binds "$?"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-if (( ${#pending_binds[@]} )) && rsyslog_running; then
-    : > "$RSYSLOG_PENDING"
+if (( ${#pending_binds[@]} )) && [[ ! -e $RSYSLOG_PENDING ]]; then
+    schedule_rsyslog_restart
 fi
 for src in "${pending_binds[@]}"; do
     mountpoint -q -- "$src" && fail "A mount appeared at $src during setup."
@@ -641,15 +738,16 @@ for src in "${pending_binds[@]}"; do
     # Keep util-linux from expanding the pinned descriptor back to a pathname.
     mount --no-canonicalize --bind "${sources[$src]}" "$src"
 done
-[[ $(volume_uuid "$VOLUME" "$pinned_id") == "$EXPECTED_UUID" ]] || fail "The volume at $VOLUME changed during setup."
 declare -A selected_filesystems=()
 for src in "${!sources[@]}"; do
-    mountpoint -q -- "$src" && same_directory "$src" "${sources[$src]}" || fail "Could not verify the bind mount at $src."
+    mountpoint -q -- "$src" && same_directory "$src" "${sources[$src]}" && writable_mount "$src" || \
+        fail "Could not verify a writable bind mount at $src."
     selected_filesystems[$src]=$(stat -fLc '%t:%i' -- "${sources[$src]}")
 done
-if (( ${#attempted_binds[@]} )) && [[ ! -e $RSYSLOG_PENDING ]] && rsyslog_running; then
-    : > "$RSYSLOG_PENDING"
+if (( ${#attempted_binds[@]} )) && [[ ! -e $RSYSLOG_PENDING ]]; then
+    schedule_rsyslog_restart
 fi
+[[ $(volume_uuid "$VOLUME" "$pinned_id") == "$EXPECTED_UUID" ]] || fail "The volume at $VOLUME changed during setup."
 record_mounts "${!sources[@]}" || fail 'Could not remember the active log mounts.'
 trap - EXIT INT TERM
 
@@ -721,6 +819,7 @@ for file in "${CONFIG_FILES[@]}"; do
     esac
     replace_config "$staged/${file##*/}" "$file" "$mode"
 done
+install_journal_settings
 
 systemctl daemon-reload
 TIMER_ENABLE_CHANGED=1
@@ -751,7 +850,7 @@ for pair in "${LOG_PAIRS[@]}"; do
     src=${pair%%:*}
     suffix=${pair#*:}
     dst="$LOG_ROOT/$suffix"
-    mountpoint -q -- "$src" && same_directory "$src" "$dst" || \
+    mountpoint -q -- "$src" && same_directory "$src" "$dst" && writable_mount "$src" || \
         fail "Final verification failed for $src"
 done
 CONFIG_IN_PROGRESS=0
