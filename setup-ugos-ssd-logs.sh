@@ -15,34 +15,64 @@ UUID_FILE=/etc/ugos-ssd-logs.uuid
 MOUNT_SCRIPT=/usr/local/sbin/ugos-ssd-logs.sh
 SERVICE_FILE=/etc/systemd/system/ugos-ssd-logs.service
 TIMER_FILE=/etc/systemd/system/ugos-ssd-logs.timer
-JOURNAL_FILE=/etc/systemd/journald.conf.d/99-emmc.conf
+JOURNAL_FILE=/etc/systemd/journald.conf.d/99-ugos-log-relocator.conf
+LEGACY_JOURNAL_FILE=/etc/systemd/journald.conf.d/99-emmc.conf
+RSYSLOG_PENDING=/run/ugos-ssd-logs-rsyslog-pending
+STALE_WRITERS=/run/ugos-ssd-logs-stale-writers
+MOUNT_RECORD=/run/ugos-ssd-logs-mounts
 # Each pair maps a system log path to a directory name under system-logs.
 LOG_PAIRS=(/var/ugreen/log:ugreen-log /var/log:var-log)
 
 # Print an informational message to standard output.
 info() { printf '[INFO] %s\n' "$*"; }
 
+# Print a warning to standard error.
+warn() { printf '[WARN] %s\n' "$*" >&2; }
+
 # Print an error to standard error and exit with status 1.
 fail() { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 
+# Detect rsyslog during startup as well as after it has signalled readiness.
+rsyslog_running() {
+    local state
+    state=$(systemctl show --property=ActiveState --value rsyslog.service) || return 1
+    case $state in
+        active|reloading|activating) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 [[ $EUID -eq 0 ]] || fail 'Run this installer with sudo.'
-for bin in findmnt mountpoint stat systemctl flock cmp rm; do
+for bin in findmnt mountpoint stat systemctl flock cmp rm cp install mktemp mv mkdir; do
     command -v "$bin" >/dev/null 2>&1 || fail "Required command not found: $bin"
 done
 
 # Helpers for destination selection, mount checks, and eMMC restore.
 # The boot helper also uses the volume, directory, and mount identity checks.
 
-# Return a UUID for an exact mountpoint on a writable Btrfs or ext4 filesystem.
+# Return the UUID of a writable data volume, optionally checking a pinned mount ID.
 volume_uuid() {
-    local path=$1 metadata fs uuid options
+    local path=$1 pinned_id=${2-} metadata mount_id fs uuid options
     [[ -d $path && ! -L $path ]] && mountpoint -q -- "$path" || return 1
-    metadata=$(findmnt -rn -M "$path" -o FSTYPE,UUID,OPTIONS) || return 1
+    metadata=$(findmnt -rn -M "$path" -o ID,FSTYPE,UUID,OPTIONS) || return 1
     [[ $metadata != *$'\n'* ]] || return 1
-    read -r fs uuid options <<< "$metadata"
+    read -r mount_id fs uuid options <<< "$metadata"
+    [[ -z $pinned_id || $mount_id == "$pinned_id" ]] || return 1
     [[ $fs == btrfs || $fs == ext4 ]] || return 1
     [[ -n $uuid && ,$options, == *,rw,* ]] || return 1
     printf '%s\n' "$uuid"
+}
+
+# Read the kernel mount ID of an open descriptor in this process.
+fd_mount_id() {
+    local field value
+    while read -r field value _; do
+        if [[ $field == mnt_id: ]]; then
+            printf '%s\n' "$value"
+            return 0
+        fi
+    done < "/proc/self/fdinfo/$1"
+    return 1
 }
 
 # Prompt for a destination and record its path and UUID. An empty path selects eMMC.
@@ -78,6 +108,14 @@ log_directory_ok() {
     [[ ! -e $path ]] || { [[ -d $path ]] && ! mountpoint -q -- "$path"; }
 }
 
+# Require root control of the directories that contain the bind sources.
+trusted_parent() {
+    local metadata owner mode
+    metadata=$(stat -Lc '%u %a' -- "$1") || return 1
+    read -r owner mode <<< "$metadata"
+    [[ $owner == 0 && $mode =~ ^[0-7]{1,4}$ ]] && (( (8#$mode & 022) == 0 ))
+}
+
 # Compare device and inode numbers to identify the same directory.
 same_directory() {
     local src_id dst_id
@@ -85,10 +123,49 @@ same_directory() {
         dst_id=$(stat -Lc '%d:%i' -- "$2") && [[ $src_id == "$dst_id" ]]
 }
 
+# Return the ID and directory identity of an exact, unstacked mount.
+mount_identity() {
+    local id directory_id
+    id=$(findmnt -rn -M "$1" -o ID) || return 1
+    [[ $id =~ ^[0-9]+$ ]] || return 1
+    directory_id=$(stat -Lc '%d:%i' -- "$1") || return 1
+    printf '%s:%s\n' "$id" "$directory_id"
+}
+
+# Remember verified live binds so they can be recognized after a source detach.
+record_mounts() {
+    local entry src temporary
+    local -a entries=()
+    for src in "$@"; do
+        entry=$(mount_identity "$src") || return 1
+        entries+=("$entry"$'\t'"$src")
+    done
+    temporary=$(mktemp "$MOUNT_RECORD.XXXXXX") || return 1
+    if printf '%s\n' "${entries[@]}" > "$temporary" && mv -fT -- "$temporary" "$MOUNT_RECORD"; then
+        return 0
+    fi
+    rm -f -- "$temporary"
+    return 1
+}
+
+# Match the current mount identity against a record made during this boot.
+recorded_mount() {
+    local src=$1 id recorded_id recorded_path
+    [[ -f $MOUNT_RECORD && ! -L $MOUNT_RECORD ]] || return 1
+    id=$(mount_identity "$src") || return 1
+    while IFS=$'\t' read -r recorded_id recorded_path; do
+        if [[ $recorded_id == "$id" && $recorded_path == "$src" ]]; then
+            return 0
+        fi
+    done < "$MOUNT_RECORD"
+    return 1
+}
+
 # Match a live bind to a log directory on any mounted /volume*, including a
 # previous destination when a new UUID is staged for reboot.
 managed_mount() {
     local src=$1 suffix=$2 path
+    recorded_mount "$src" && return 0
     for path in /volume*; do
         [[ -d $path && ! -L $path ]] && mountpoint -q -- "$path" || continue
         log_directory_ok "$path/system-logs" && log_directory_ok "$path/system-logs/$suffix" || continue
@@ -102,6 +179,7 @@ managed_mount() {
 inspect_mounts() {
     local pair src suffix
     REBOOT_REQUIRED=0
+    MANAGED_MOUNTS=()
     for pair in "${LOG_PAIRS[@]}"; do
         src=${pair%%:*}
         suffix=${pair#*:}
@@ -112,8 +190,11 @@ inspect_mounts() {
         fi
         if managed_mount "$src" "$suffix"; then
             REBOOT_REQUIRED=1
+            MANAGED_MOUNTS+=("$src")
         elif [[ -n $VOLUME ]]; then
             fail "Unexpected mount at $src."
+        else
+            warn "$src has an unrecognized mount. If an earlier log bind is still active, reboot to clear it."
         fi
     done
 }
@@ -121,6 +202,7 @@ inspect_mounts() {
 # Print the journald drop-in used for volume logging.
 journal_settings() {
     cat <<'JOURNAL'
+# Managed by ugos-log-relocator.
 [Journal]
 Storage=volatile
 RuntimeMaxUse=256M
@@ -136,29 +218,186 @@ owns_journal_settings() {
 # Stop the installer's timer and service if installed.
 stop_redirection() {
     if [[ -f $TIMER_FILE ]]; then
-        systemctl stop "${TIMER_FILE##*/}"
+        systemctl stop "${TIMER_FILE##*/}" || return 1
     fi
     if [[ -f $SERVICE_FILE ]]; then
-        systemctl stop "${SERVICE_FILE##*/}"
+        systemctl stop "${SERVICE_FILE##*/}" || return 1
     fi
+}
+
+# Replace a file atomically, preserving saved metadata when no mode is supplied.
+replace_config() {
+    local source=$1 destination=$2 mode=${3-} temporary
+    local -a copy=(cp -a)
+    [[ -z $mode ]] || copy=(install -m "$mode")
+    temporary=$(mktemp "$destination.XXXXXX") || return 1
+    if "${copy[@]}" -- "$source" "$temporary" && mv -fT -- "$temporary" "$destination"; then
+        return 0
+    fi
+    rm -f -- "$temporary"
+    return 1
+}
+
+# Copy existing regular files into the transaction backup.
+backup_files() {
+    local file
+    for file in "$@"; do
+        if [[ -e $file || -L $file ]]; then
+            [[ -f $file && ! -L $file ]] || fail "Expected a regular configuration file at $file."
+            cp -a -- "$file" "$WORK_DIR/previous/${file##*/}"
+        fi
+    done
+}
+
+# Save installed files and the timer state before stopping the old setup.
+backup_configuration() {
+    backup_files "${CONFIG_FILES[@]}"
+    OLD_TIMER_ENABLED=$(systemctl is-enabled "${TIMER_FILE##*/}" 2>/dev/null) || :
+    OLD_TIMER_ACTIVE=0
+    if systemctl is-active --quiet "${TIMER_FILE##*/}"; then
+        OLD_TIMER_ACTIVE=1
+    fi
+}
+
+# Snapshot helper state only after its timer and service have stopped.
+backup_runtime() {
+    backup_files "$RSYSLOG_PENDING" "$STALE_WRITERS" "$MOUNT_RECORD"
+    RUNTIME_BACKED_UP=1
+}
+
+# Undo binds introduced by this activation, leaving pre-existing mounts in place.
+rollback_activation_mounts() {
+    local pair src expected index failed=0
+    local -a mounts=()
+    for (( index=${#LOG_PAIRS[@]}-1; index>=0; index-- )); do
+        pair=${LOG_PAIRS[index]}
+        src=${pair%%:*}
+        expected=${ACTIVATION_MOUNTS[$src]-}
+        [[ -n $expected ]] && mountpoint -q -- "$src" || continue
+        if [[ $(stat -Lc '%d:%i' -- "$src") == "$expected" ]]; then
+            mounts+=("$src")
+        fi
+    done
+    (( ${#mounts[@]} )) || return 0
+
+    if rsyslog_running; then
+        RSYSLOG_STOPPED=1
+        systemctl stop rsyslog.service || failed=1
+    fi
+    for src in "${mounts[@]}"; do
+        if ! umount -- "$src"; then
+            warn "Could not undo the mount at $src. Reboot to clear it."
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+# Restore the saved configuration and units when an activation step fails.
+rollback_configuration() {
+    local file saved failed=0
+    local -a files=("${CONFIG_FILES[@]}")
+    if (( RUNTIME_BACKED_UP )); then
+        files+=("$RSYSLOG_PENDING" "$STALE_WRITERS" "$MOUNT_RECORD")
+    fi
+    stop_redirection || failed=1
+    rollback_activation_mounts || failed=1
+    if (( TIMER_ENABLE_CHANGED )) && [[ -f $TIMER_FILE ]]; then
+        systemctl disable "${TIMER_FILE##*/}" || failed=1
+    fi
+    for file in "${files[@]}"; do
+        saved="$WORK_DIR/previous/${file##*/}"
+        if [[ -f $saved ]]; then
+            replace_config "$saved" "$file" || failed=1
+        else
+            rm -f -- "$file" || failed=1
+        fi
+    done
+    systemctl daemon-reload || failed=1
+    if (( TIMER_ENABLE_CHANGED )); then
+        case $OLD_TIMER_ENABLED in
+            enabled) systemctl enable "${TIMER_FILE##*/}" || failed=1 ;;
+            enabled-runtime) systemctl enable --runtime "${TIMER_FILE##*/}" || failed=1 ;;
+        esac
+    fi
+    if (( JOURNAL_RESTARTED )); then
+        systemctl restart systemd-journald.service || failed=1
+    fi
+    if (( OLD_RSYSLOG_ACTIVE || RSYSLOG_STOPPED )) && ! rsyslog_running; then
+        systemctl start rsyslog.service || failed=1
+    fi
+    if (( OLD_TIMER_ACTIVE )); then
+        systemctl start "${TIMER_FILE##*/}" || failed=1
+    fi
+    return "$failed"
+}
+
+# Roll back unfinished changes on exit and retain backups if rollback fails.
+finish_configuration() {
+    local status=$1
+    trap - EXIT
+    if (( CONFIG_IN_PROGRESS )); then
+        if ! rollback_configuration; then
+            warn "Configuration rollback was incomplete. Backups are in $WORK_DIR/previous until reboot."
+            exit 1
+        fi
+        warn 'Restored the previous logging configuration.'
+    fi
+    rm -rf -- "$WORK_DIR" || warn "Could not remove staging directory $WORK_DIR."
+    exit "$status"
+}
+
+# Create private working directories for staged files and configuration backups.
+stage_configuration() {
+    WORK_DIR=$(mktemp -d /run/ugos-log-relocator.XXXXXX)
+    declare -gA ACTIVATION_MOUNTS=()
+    CONFIG_IN_PROGRESS=0
+    RUNTIME_BACKED_UP=0
+    TIMER_ENABLE_CHANGED=0
+    JOURNAL_RESTARTED=0
+    OLD_RSYSLOG_ACTIVE=0
+    RSYSLOG_STOPPED=0
+    trap 'finish_configuration "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mkdir -- "$WORK_DIR/previous" "$WORK_DIR/staged"
 }
 
 # Remove redirection for eMMC restore and report if a reboot is needed.
 restore_emmc() {
+    local file
     # Existing binds disappear at reboot, after services release their log files.
-    inspect_mounts
-    if [[ -e $TIMER_FILE || -e $SERVICE_FILE || -e $MOUNT_SCRIPT || -e $UUID_FILE ]]; then
+    if [[ -e $TIMER_FILE || -e $SERVICE_FILE || -e $MOUNT_SCRIPT || -e $UUID_FILE ]] || owns_journal_settings; then
+        CONFIG_FILES=("$TIMER_FILE" "$SERVICE_FILE" "$MOUNT_SCRIPT" "$UUID_FILE")
+        if owns_journal_settings; then
+            CONFIG_FILES+=("$JOURNAL_FILE")
+        fi
+        stage_configuration
+        backup_configuration
+        CONFIG_IN_PROGRESS=1
         stop_redirection
+        backup_runtime
+        inspect_mounts
+        if (( ${#MANAGED_MOUNTS[@]} )) && ! record_mounts "${MANAGED_MOUNTS[@]}"; then
+            warn 'Could not record the active log mounts. Reboot after restoring eMMC.'
+        fi
         if [[ -f $TIMER_FILE ]]; then
+            TIMER_ENABLE_CHANGED=1
             systemctl disable "${TIMER_FILE##*/}"
         fi
-        if owns_journal_settings; then
-            rm -f -- "$JOURNAL_FILE"
-        fi
-        rm -f -- "$TIMER_FILE" "$SERVICE_FILE" "$MOUNT_SCRIPT" "$UUID_FILE"
+        rm -f -- "${CONFIG_FILES[@]}"
         systemctl daemon-reload
+        CONFIG_IN_PROGRESS=0
+        rm -f -- "$RSYSLOG_PENDING" "$STALE_WRITERS" || warn 'Could not clear the runtime log status.'
         REBOOT_REQUIRED=1
+    else
+        inspect_mounts
     fi
+    for file in "$LEGACY_JOURNAL_FILE" "$JOURNAL_FILE"; do
+        if [[ -e $file || -L $file ]]; then
+            info "Existing settings at $file may keep the journal in RAM."
+        fi
+    done
     if (( REBOOT_REQUIRED )); then
         info 'Default eMMC logging is selected. Reboot the NAS to apply it.'
     else
@@ -189,13 +428,24 @@ fi
 # Stage 4. Validate the selected volume and current log mounts
 # Recheck the UUID from the menu and check for conflicting mounts or a custom
 # journal drop-in before preparing the destination.
-for bin in cp mount systemd-analyze install chown chmod mkdir mktemp mv; do
+for bin in mount umount systemd-analyze chown chmod find readlink; do
     command -v "$bin" >/dev/null 2>&1 || fail "Required command not found: $bin"
 done
 [[ $(cp --help 2>&1) == *--attributes-only* ]] || \
     fail 'GNU cp with --attributes-only is required to preserve log layouts without copying log contents.'
+# Prefer a skip mode that reports success when the destination already exists.
+COPY_SKIP_OPTION=--no-clobber
+if cp --update=none --version >/dev/null 2>&1; then
+    COPY_SKIP_OPTION=--update=none
+else
+    cp_version=$(LC_ALL=C cp --version)
+    case ${cp_version%%$'\n'*} in
+        'cp (GNU coreutils) 9.2'|'cp (GNU coreutils) 9.2'[.-]*) COPY_SKIP_OPTION= ;;
+    esac
+fi
 
 [[ $(volume_uuid "$VOLUME") == "$VOLUME_UUID" ]] || fail "The mounted filesystem at $VOLUME changed. Select the volume again."
+trusted_parent "$VOLUME" || fail "$VOLUME must be owned by root and writable only by root."
 if [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]]; then
     owns_journal_settings || fail "Existing journal drop-in has custom settings: $JOURNAL_FILE"
 fi
@@ -208,6 +458,20 @@ info "Verified volume at $VOLUME (UUID: $VOLUME_UUID)"
 # Stage 5. Prepare the log directories on the selected volume
 # Set up both destinations before installing the boot helper.
 
+# Merge missing entries on coreutils 9.2, where a skipped copy returns an error.
+copy_missing_log_entries() {
+    local src=$1 dst=$2 entry target
+    for entry in "$src"/*; do
+        target="$dst/${entry##*/}"
+        if [[ ! -e $target && ! -L $target ]]; then
+            cp -a --attributes-only --no-clobber -T -- "$entry" "$target"
+        elif [[ -d $entry && ! -L $entry ]]; then
+            [[ -d $target && ! -L $target ]] || fail "Expected a directory at $target."
+            copy_missing_log_entries "$entry" "$target"
+        fi
+    done
+}
+
 # Copy the log layout and metadata, creating empty file placeholders.
 prepare_dir() {
     local src=$1 dst=$2
@@ -218,41 +482,48 @@ prepare_dir() {
     mkdir -p "$dst"
     chown --reference="$src" "$dst"
     chmod --reference="$src" "$dst"
-    cp -a --attributes-only --no-clobber "$src/." "$dst/"
+    if [[ -n $COPY_SKIP_OPTION ]]; then
+        cp -a --attributes-only "$COPY_SKIP_OPTION" -- "$src/." "$dst/"
+    else
+        (shopt -s dotglob nullglob; copy_missing_log_entries "$src" "$dst")
+    fi
     info "Prepared $VOLUME/$dst"
 }
 
 # Use the mounted filesystem as the working directory to keep relative writes
 # on that filesystem even if the volume is detached during setup.
 (
-    cd -- "$VOLUME"
-    [[ $(volume_uuid "$VOLUME") == "$VOLUME_UUID" ]] && same_directory . "$VOLUME" || \
+    exec {volume_fd}<"$VOLUME"
+    pinned_id=$(fd_mount_id "$volume_fd")
+    [[ $(volume_uuid "$VOLUME" "$pinned_id") == "$VOLUME_UUID" ]] || \
         fail "The mounted filesystem at $VOLUME changed. Select the volume again."
+    cd -- "/proc/self/fd/$volume_fd"
+    trusted_parent . || fail "$VOLUME must be owned by root and writable only by root."
     for path in system-logs system-logs/ugreen-log system-logs/var-log; do
         log_directory_ok "$path" || fail "Expected a regular directory at $VOLUME/$path."
     done
+    mkdir -p -- system-logs
+    trusted_parent system-logs || fail "$LOG_ROOT must be owned by root and writable only by root."
     for pair in "${LOG_PAIRS[@]}"; do
         prepare_dir "${pair%%:*}" "system-logs/${pair#*:}"
     done
 )
 
 # Stage 6. Install the mount helper and save the volume UUID
-# Prepare the helper and UUID in temporary files, then check the helper's
-# syntax. At runtime the helper checks the UUID before applying either bind.
-install -d -m 755 /usr/local/sbin
-temp_helper=$(mktemp "$MOUNT_SCRIPT.XXXXXX")
-temp_uuid=
-trap 'rm -f -- "$temp_helper" ${temp_uuid:+"$temp_uuid"}' EXIT
-temp_uuid=$(mktemp "$UUID_FILE.XXXXXX")
+# Stage the helper and UUID. The helper keeps the source filesystem pinned
+# while it checks the UUID and binds both log directories.
+stage_configuration
+CONFIG_FILES=("$MOUNT_SCRIPT" "$UUID_FILE" "$SERVICE_FILE" "$TIMER_FILE" "$JOURNAL_FILE")
+staged="$WORK_DIR/staged"
 {
-    printf '#!/usr/bin/env bash\nset -euo pipefail\nVOLUME=%q\n' "$VOLUME"
-    declare -f volume_uuid log_directory_ok same_directory
+    printf '#!/usr/bin/env bash\nset -euo pipefail\numask 077\nVOLUME=%q\n' "$VOLUME"
+    printf 'UUID_FILE=%q\nRSYSLOG_PENDING=%q\nSTALE_WRITERS=%q\nMOUNT_RECORD=%q\n' \
+        "$UUID_FILE" "$RSYSLOG_PENDING" "$STALE_WRITERS" "$MOUNT_RECORD"
+    declare -p LOG_PAIRS
+    declare -f volume_uuid fd_mount_id log_directory_ok trusted_parent same_directory mount_identity record_mounts rsyslog_running warn fail
     cat <<'MOUNT_HELPER'
-UUID_FILE="/etc/ugos-ssd-logs.uuid"
-
 if [[ ! -s "$UUID_FILE" ]]; then
-    echo 'ERROR: Volume UUID configuration is missing.' >&2
-    exit 1
+    fail 'Volume UUID configuration is missing.'
 fi
 
 # UGOS mounts the volume dynamically; don't mount anything too early.
@@ -262,79 +533,146 @@ if ! mountpoint -q -- "$VOLUME"; then
 fi
 
 EXPECTED_UUID=$(< "$UUID_FILE")
-if [[ $(volume_uuid "$VOLUME") != "$EXPECTED_UUID" ]]; then
-    echo "ERROR: Unexpected or read-only filesystem at $VOLUME; refusing to bind logs." >&2
-    exit 1
-fi
+exec {volume_fd}<"$VOLUME" || fail "Could not open $VOLUME."
+pinned_id=$(fd_mount_id "$volume_fd") || fail "Could not identify the mount at $VOLUME."
+[[ $(volume_uuid "$VOLUME" "$pinned_id") == "$EXPECTED_UUID" ]] || \
+    fail "Unexpected or read-only filesystem at $VOLUME."
 
-LOG_ROOT="$VOLUME/system-logs"
-for path in "$LOG_ROOT" "$LOG_ROOT/ugreen-log" "$LOG_ROOT/var-log"; do
-    if ! log_directory_ok "$path"; then
-        echo "ERROR: Expected a regular directory at $path." >&2
-        exit 1
-    fi
-done
+LOG_ROOT="/proc/self/fd/$volume_fd/system-logs"
+log_directory_ok "$LOG_ROOT" || fail "Expected a regular directory at $VOLUME/system-logs."
+trusted_parent "/proc/self/fd/$volume_fd" && trusted_parent "$LOG_ROOT" || \
+    fail "$VOLUME and its system-logs directory must be owned by root and writable only by root."
+declare -A sources=() original_filesystems=()
+declare -a pending_binds=() attempted_binds=()
 
-CHANGED=0
-
-# Bind the selected directory over the system log path. Accept an existing
-# correct bind and reject a conflicting mount.
-bind_log_dir() {
-    local src=$1 dst=$2
-    [[ -d $src && -d $dst ]] || {
-        echo "ERROR: Missing source or destination: $src -> $dst" >&2
-        return 1
-    }
-
-    if mountpoint -q "$src"; then
-        if same_directory "$src" "$dst"; then
-            echo "Already redirected: $src"
-            return 0
+# Remove only mounts created by this invocation, in reverse order.
+rollback_binds() {
+    local status=$1 index src
+    trap - EXIT
+    for (( index=${#attempted_binds[@]}-1; index>=0; index-- )); do
+        src=${attempted_binds[index]}
+        if mountpoint -q -- "$src" && same_directory "$src" "${sources[$src]}"; then
+            umount -- "$src" || warn "Could not undo the mount at $src. Reboot to clear it."
         fi
-        echo "ERROR: Unexpected mount at $src; refusing to stack mounts." >&2
-        return 1
-    fi
-
-    mount --bind "$dst" "$src"
-    CHANGED=1
-    echo "Redirected: $src -> $dst"
+    done
+    exit "$status"
 }
 
-bind_log_dir /var/ugreen/log "$LOG_ROOT/ugreen-log"
-bind_log_dir /var/log "$LOG_ROOT/var-log"
+# Check that both mount targets are safe before changing either one.
+prepare_bind() {
+    local src=$1 suffix=$2 dst fd original
+    dst="$LOG_ROOT/$suffix"
+    [[ -d $src && ! -L $src && -d $dst ]] && log_directory_ok "$dst" || \
+        fail "Invalid log directory for $src."
+    exec {fd}<"$dst"
+    [[ $(fd_mount_id "$fd") == "$pinned_id" ]] || fail "Unexpected mount at $VOLUME/system-logs/$suffix."
+    sources[$src]="/proc/self/fd/$fd"
 
-# Ensure rsyslog reopens its file outputs after a new bind mount.
-if (( CHANGED )) && systemctl is-active --quiet rsyslog.service; then
-    systemctl try-restart rsyslog.service
+    if mountpoint -q -- "$src"; then
+        same_directory "$src" "${sources[$src]}" || fail "Unexpected mount at $src."
+        original=${src%/*}
+    else
+        original=$src
+        pending_binds+=("$src")
+    fi
+    original_filesystems[$src]=$(stat -fLc '%t:%i' -- "$original")
+}
+
+# Report visible processes with writable descriptors on the original filesystem.
+check_open_log_files() {
+    local fd path src filesystem pid field flags value
+    : > "$STALE_WRITERS" || return 1
+    while IFS= read -r -d '' fd; do
+        [[ -f $fd ]] || continue
+        path=$(readlink -- "$fd" 2>/dev/null) || continue
+        case $path in
+            /var/ugreen/log/*) src=/var/ugreen/log ;;
+            /var/log/*) src=/var/log ;;
+            *) continue ;;
+        esac
+        # OverlayFS can expose different st_dev values for a directory and file.
+        filesystem=$(stat -fLc '%t:%i' -- "$fd" 2>/dev/null) || continue
+        [[ $filesystem == "${original_filesystems[$src]}" && $filesystem != "${selected_filesystems[$src]}" ]] || continue
+        flags=
+        while read -r field value _; do
+            if [[ $field == flags: ]]; then
+                flags=$value
+                break
+            fi
+        done 2>/dev/null < "${fd/\/fd\//\/fdinfo\/}" || continue
+        [[ $flags =~ ^[0-7]+$ ]] && (( (8#$flags & 3) == 1 || (8#$flags & 3) == 2 )) || continue
+        pid=${fd#/proc/}
+        pid=${pid%%/*}
+        printf 'PID %s has an open writable log on the original filesystem: %q\n' "$pid" "$path" >> "$STALE_WRITERS" || return 1
+    done < <(find /proc/[0-9]*/fd -maxdepth 1 -type l \( -lname '/var/log/*' -o -lname '/var/ugreen/log/*' \) -print0 2>/dev/null)
+    if [[ -s $STALE_WRITERS ]]; then
+        warn 'Some processes still have logs open on the original filesystem. Reopen their logs or restart the affected services.'
+        cat -- "$STALE_WRITERS" >&2 || return 1
+    fi
+}
+
+for pair in "${LOG_PAIRS[@]}"; do
+    prepare_bind "${pair%%:*}" "${pair#*:}"
+done
+
+trap 'rollback_binds "$?"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if (( ${#pending_binds[@]} )) && rsyslog_running; then
+    : > "$RSYSLOG_PENDING"
+fi
+for src in "${pending_binds[@]}"; do
+    mountpoint -q -- "$src" && fail "A mount appeared at $src during setup."
+    # Track the attempt before mount can change the kernel mount table.
+    attempted_binds+=("$src")
+    # Keep util-linux from expanding the pinned descriptor back to a pathname.
+    mount --no-canonicalize --bind "${sources[$src]}" "$src"
+done
+[[ $(volume_uuid "$VOLUME" "$pinned_id") == "$EXPECTED_UUID" ]] || fail "The volume at $VOLUME changed during setup."
+declare -A selected_filesystems=()
+for src in "${!sources[@]}"; do
+    mountpoint -q -- "$src" && same_directory "$src" "${sources[$src]}" || fail "Could not verify the bind mount at $src."
+    selected_filesystems[$src]=$(stat -fLc '%t:%i' -- "${sources[$src]}")
+done
+if (( ${#attempted_binds[@]} )) && [[ ! -e $RSYSLOG_PENDING ]] && rsyslog_running; then
+    : > "$RSYSLOG_PENDING"
+fi
+record_mounts "${!sources[@]}" || fail 'Could not remember the active log mounts.'
+trap - EXIT INT TERM
+
+# Retry a recorded restart even if the previous attempt left rsyslog inactive.
+if [[ -e $RSYSLOG_PENDING ]]; then
+    if systemctl restart rsyslog.service; then
+        rm -f -- "$RSYSLOG_PENDING" || warn 'Could not clear the rsyslog restart marker.'
+    else
+        warn 'rsyslog did not restart. The timer will retry.'
+    fi
 fi
 
-echo 'Volume log mount check completed.'
+if ! check_open_log_files; then
+    rm -f -- "$STALE_WRITERS" || :
+    warn 'Could not check for open log files on the original filesystem.'
+fi
+echo 'Both log bind mounts verified.'
 MOUNT_HELPER
-} > "$temp_helper"
-bash -n "$temp_helper"
-chmod 755 "$temp_helper"
-printf '%s\n' "$VOLUME_UUID" > "$temp_uuid"
-
-# Stop the previous units and recheck the live mounts before installing.
-stop_redirection
-inspect_mounts
-mv -fT -- "$temp_helper" "$MOUNT_SCRIPT"
-mv -fT -- "$temp_uuid" "$UUID_FILE"
+} > "$staged/${MOUNT_SCRIPT##*/}"
+bash -n "$staged/${MOUNT_SCRIPT##*/}"
+printf '%s\n' "$VOLUME_UUID" > "$staged/${UUID_FILE##*/}"
 
 # Stage 7. Configure systemd and journald
 # Create a service to run the helper and a timer to check the mounts at boot
 # and retry periodically. Keep the journal in RAM with syslog forwarding.
-cat > "$SERVICE_FILE" <<'SERVICE'
+cat > "$staged/${SERVICE_FILE##*/}" <<'SERVICE'
 [Unit]
 Description=Redirect UGOS and Linux logs to a storage volume
 After=storage_serv.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/ugos-ssd-logs.sh
+ExecStart=/bin/bash /usr/local/sbin/ugos-ssd-logs.sh
 SERVICE
 
-cat > "$TIMER_FILE" <<'TIMER'
+cat > "$staged/${TIMER_FILE##*/}" <<'TIMER'
 [Unit]
 Description=Check UGOS and Linux log mounts
 
@@ -348,34 +686,77 @@ Unit=ugos-ssd-logs.service
 WantedBy=timers.target
 TIMER
 
-install -d -m 755 /etc/systemd/journald.conf.d
-journal_settings > "$JOURNAL_FILE"
+journal_settings > "$staged/${JOURNAL_FILE##*/}"
 
 # Stage 8. Activate the setup and verify the mounts
-# Validate the units. If logs are still mounted from another volume, enable
-# the timer for the next boot. Otherwise start it now and check both mounts.
-systemd-analyze verify "$SERVICE_FILE" "$TIMER_FILE"
+# Validate staged units before stopping or replacing anything. If logs are
+# still mounted from another volume, schedule the switch for reboot.
+systemd-analyze verify "$staged/${SERVICE_FILE##*/}" "$staged/${TIMER_FILE##*/}"
+backup_configuration
+CONFIG_IN_PROGRESS=1
+stop_redirection
+backup_runtime
+inspect_mounts
+for directory in "${MOUNT_SCRIPT%/*}" "${JOURNAL_FILE%/*}"; do
+    [[ -d $directory ]] || install -d -m 755 -- "$directory"
+done
+for file in "${CONFIG_FILES[@]}"; do
+    case $file in
+        "$MOUNT_SCRIPT") mode=755 ;;
+        "$UUID_FILE") mode=600 ;;
+        *) mode=644 ;;
+    esac
+    replace_config "$staged/${file##*/}" "$file" "$mode"
+done
 
 systemctl daemon-reload
+TIMER_ENABLE_CHANGED=1
+systemctl enable "${TIMER_FILE##*/}"
 if (( REBOOT_REQUIRED )); then
-    systemctl enable "${TIMER_FILE##*/}"
+    CONFIG_IN_PROGRESS=0
     info "$VOLUME is selected. Reboot the NAS to switch the active log mounts."
     exit 0
 fi
 
+# Record the identities of mounts this activation can create for rollback.
+for pair in "${LOG_PAIRS[@]}"; do
+    src=${pair%%:*}
+    if ! mountpoint -q -- "$src"; then
+        ACTIVATION_MOUNTS[$src]=$(stat -Lc '%d:%i' -- "$LOG_ROOT/${pair#*:}")
+    fi
+done
+if rsyslog_running; then
+    OLD_RSYSLOG_ACTIVE=1
+fi
+
+JOURNAL_RESTARTED=1
 systemctl restart systemd-journald.service
-systemctl enable --now ugos-ssd-logs.timer
-systemctl start ugos-ssd-logs.service
+systemctl start "${TIMER_FILE##*/}"
+systemctl start "${SERVICE_FILE##*/}"
 
 for pair in "${LOG_PAIRS[@]}"; do
     src=${pair%%:*}
     suffix=${pair#*:}
     dst="$LOG_ROOT/$suffix"
-    same_directory "$src" "$dst" || \
+    mountpoint -q -- "$src" && same_directory "$src" "$dst" || \
         fail "Final verification failed for $src"
-    findmnt --mountpoint "$src"
 done
+CONFIG_IN_PROGRESS=0
 
-info "Installation complete. Both log directories now use $VOLUME."
-info 'The systemd journal uses RAM. Boot-time remounts are handled by ugos-ssd-logs.timer.'
+for pair in "${LOG_PAIRS[@]}"; do
+    findmnt --mountpoint "${pair%%:*}" || :
+done
+info "Verified both log bind mounts on $VOLUME."
+if [[ -e $RSYSLOG_PENDING ]]; then
+    warn 'The rsyslog restart is pending. The timer will retry.'
+fi
+if [[ -s $STALE_WRITERS ]]; then
+    warn "Some log writers still need to reopen their files. See journalctl -u ${SERVICE_FILE##*/}."
+elif [[ ! -f $STALE_WRITERS ]]; then
+    warn "The open-log check did not finish. See journalctl -u ${SERVICE_FILE##*/}."
+elif [[ ! -e $RSYSLOG_PENDING ]]; then
+    info 'Installation complete.'
+fi
+info 'Installed a journald drop-in for RAM storage and syslog forwarding.'
+info 'Boot-time remounts are handled by ugos-ssd-logs.timer.'
 info 'Reboot later to verify that UGOS recreates both mounts automatically.'
