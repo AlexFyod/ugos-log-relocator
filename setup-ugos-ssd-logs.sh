@@ -440,7 +440,11 @@ if cp --update=none --version >/dev/null 2>&1; then
 else
     cp_version=$(LC_ALL=C cp --version)
     case ${cp_version%%$'\n'*} in
-        'cp (GNU coreutils) 9.2'|'cp (GNU coreutils) 9.2'[.-]*) COPY_SKIP_OPTION= ;;
+        'cp (GNU coreutils) 9.2'|'cp (GNU coreutils) 9.2'[.-]*)
+            [[ $(LC_ALL=C tar --version 2>/dev/null) == 'tar (GNU tar)'* ]] || \
+                fail 'GNU tar is required to preserve directory metadata with GNU cp 9.2.'
+            COPY_SKIP_OPTION=
+            ;;
     esac
 fi
 
@@ -458,6 +462,14 @@ info "Verified volume at $VOLUME (UUID: $VOLUME_UUID)"
 # Stage 5. Prepare the log directories on the selected volume
 # Set up both destinations before installing the boot helper.
 
+# Copy a directory header with its metadata and leave its entries in place.
+copy_directory_metadata() {
+    local src=$1 dst=$2
+    local -a metadata=(--xattrs '--xattrs-include=*')
+    tar "${metadata[@]}" --format=pax --no-recursion -C "$src" -cf - . |
+        tar "${metadata[@]}" --overwrite-dir --numeric-owner -C "$dst" -xpf -
+}
+
 # Merge missing entries on coreutils 9.2, where a skipped copy returns an error.
 copy_missing_log_entries() {
     local src=$1 dst=$2 entry target
@@ -470,6 +482,7 @@ copy_missing_log_entries() {
             copy_missing_log_entries "$entry" "$target"
         fi
     done
+    copy_directory_metadata "$src" "$dst"
 }
 
 # Copy the log layout and metadata, creating empty file placeholders.
