@@ -4,7 +4,7 @@ Redirect UGOS Pro log writes to a storage volume or restore default eMMC logging
 
 ## What it does
 
-The script uses bind mounts so programs opening either log path use the selected volume once the mounts are active. It copies the directory layout, ownership, permissions, modification times, and supported ACLs and extended attributes. It creates empty placeholders for log files missing from the destination. Earlier log contents stay where they were written. An active bind mount hides the original directory's contents at the system log path.
+The script uses bind mounts so programs opening either log path use the selected volume once the mounts are active. It copies the directory layout, ownership, permissions, modification times, and supported ACLs and extended attributes. It creates empty placeholders for log files missing from the destination. Symlinks keep their existing targets, which can point outside the log tree. Earlier log contents stay where they were written. An active bind mount hides the original directory's contents at the system log path.
 
 | UGOS Pro log path | Location on the selected volume |
 | --- | --- |
@@ -42,7 +42,7 @@ After applying the mounts, the helper restarts rsyslog if it is running or still
 
 ### Return to eMMC
 
-Run the installer again and choose **Default eMMC**. It removes the project's mount configuration. It also removes `/etc/systemd/journald.conf.d/99-ugos-log-relocator.conf` if the file matches the installer’s copy byte for byte. Volume setup stops if a file at that path differs, even if only comments or formatting were changed. An existing `99-emmc.conf` or a custom journal override can keep the journal in RAM. After reboot, the `findmnt` commands below should show no `system-logs` binds. They may return no rows or show other system mounts.
+Run the installer again and choose **Default eMMC**. It removes the project's mount configuration. It also removes `/etc/systemd/journald.conf.d/99-ugos-log-relocator.conf` if the file matches the installer’s copy byte for byte. Volume setup stops if a file at that path differs, even if only comments or formatting were changed. If another edit occupies the drop-in path while the installer is returning a saved copy, the installer reports where it kept that copy. An existing `99-emmc.conf` or a custom journal override can keep the journal in RAM. After reboot, the `findmnt` commands below should show no `system-logs` binds. They may return no rows or show other system mounts.
 
 ### Verify the log mounts
 

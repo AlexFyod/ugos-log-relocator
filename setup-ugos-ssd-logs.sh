@@ -44,7 +44,7 @@ rsyslog_running() {
 }
 
 [[ $EUID -eq 0 ]] || fail 'Run this installer with sudo.'
-for bin in findmnt mountpoint stat systemctl flock cmp rm cp install mktemp mv mkdir; do
+for bin in findmnt mountpoint stat systemctl flock cmp rm cp install mktemp mv mkdir rmdir ln; do
     command -v "$bin" >/dev/null 2>&1 || fail "Required command not found: $bin"
 done
 
@@ -306,46 +306,82 @@ backup_runtime() {
     RUNTIME_BACKED_UP=1
 }
 
-# Apply the staged drop-in after checking the file at the point of replacement.
+# Publish a prepared drop-in only if the live path is still absent.
 install_journal_settings() {
-    local saved="$WORK_DIR/previous/${JOURNAL_FILE##*/}"
-    check_journal_settings
-    backup_files "$JOURNAL_FILE"
-    if [[ -e $saved ]] && ! owns_journal_settings "$saved"; then
-        fail "Journal settings changed during setup: $JOURNAL_FILE"
+    if [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]]; then
+        check_journal_settings
+        return 0
     fi
-    check_journal_settings
+
+    JOURNAL_TEMP=$(mktemp "$JOURNAL_FILE.XXXXXX")
+    install -m 644 -- "$staged/${JOURNAL_FILE##*/}" "$JOURNAL_TEMP"
+    # Keep the inode open so rollback can recognize it even after an unlink.
+    exec {JOURNAL_INSTALL_FD}<"$JOURNAL_TEMP"
     JOURNAL_ACTION=install
-    replace_config "$staged/${JOURNAL_FILE##*/}" "$JOURNAL_FILE" 644
+    if ! ln -T -- "$JOURNAL_TEMP" "$JOURNAL_FILE" 2>/dev/null; then
+        [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]] || fail "Could not create journal drop-in: $JOURNAL_FILE"
+        check_journal_settings
+    fi
+    rm -f -- "$JOURNAL_TEMP"
+    JOURNAL_TEMP=
 }
 
-# Remove the drop-in only while it still matches the installer's copy.
+# Move the live entry aside on the same filesystem so we can inspect what moved.
+hold_journal_settings() {
+    JOURNAL_QUARANTINE=$(mktemp -d "$JOURNAL_FILE.XXXXXX") || return 1
+    if mv -fT -- "$JOURNAL_FILE" "$JOURNAL_QUARANTINE/drop-in"; then
+        return 0
+    fi
+    [[ ! -e $JOURNAL_FILE && ! -L $JOURNAL_FILE ]]
+}
+
+# Return the held entry if the live path is free. Keep it accessible on conflict.
+return_held_journal_settings() {
+    [[ -n $JOURNAL_QUARANTINE ]] || return 0
+    local held="$JOURNAL_QUARANTINE/drop-in"
+    [[ -e $held || -L $held ]] || return 0
+    if [[ -d $held && ! -L $held ]]; then
+        # A directory can only appear here after a concurrent path replacement.
+        mv -nT -- "$held" "$JOURNAL_FILE" 2>/dev/null || :
+    elif ln -PT -- "$held" "$JOURNAL_FILE" 2>/dev/null; then
+        rm -f -- "$held" || return 1
+    fi
+    if [[ -e $held || -L $held ]]; then
+        warn "Journal settings preserved at $held because they could not be returned to $JOURNAL_FILE."
+        [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]]
+    fi
+}
+
+# Hold a matching drop-in until the restore transaction commits.
 remove_journal_settings() {
-    local saved="$WORK_DIR/previous/${JOURNAL_FILE##*/}"
     owns_journal_settings || return 0
-    backup_files "$JOURNAL_FILE"
-    owns_journal_settings "$saved" && owns_journal_settings || return 0
     JOURNAL_ACTION=remove
-    rm -f -- "$JOURNAL_FILE"
+    hold_journal_settings || return 1
+    if ! owns_journal_settings "$JOURNAL_QUARANTINE/drop-in"; then
+        return_held_journal_settings || return 1
+        JOURNAL_ACTION=
+    fi
 }
 
 # Undo this transaction's journal change while preserving subsequent edits.
 rollback_journal_settings() {
-    local saved="$WORK_DIR/previous/${JOURNAL_FILE##*/}"
-    [[ -n $JOURNAL_ACTION ]] || return 0
-    if [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]]; then
-        if [[ $JOURNAL_ACTION == remove ]] || ! owns_journal_settings; then
-            warn "Preserving journal settings updated during this run at $JOURNAL_FILE."
-            return 0
-        fi
-    elif [[ $JOURNAL_ACTION == install ]]; then
-        # Atomic replacement never leaves an absent path after writing the drop-in.
-        return 0
+    if [[ $JOURNAL_ACTION == remove ]]; then
+        return_held_journal_settings
+        return
     fi
-    if [[ -f $saved ]]; then
-        replace_config "$saved" "$JOURNAL_FILE"
-    else
-        rm -f -- "$JOURNAL_FILE"
+    [[ $JOURNAL_ACTION == install ]] || return 0
+    if [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]]; then
+        if owns_journal_settings && [[ $JOURNAL_FILE -ef /proc/self/fd/$JOURNAL_INSTALL_FD ]]; then
+            hold_journal_settings || return 1
+            local held="$JOURNAL_QUARANTINE/drop-in"
+            if owns_journal_settings "$held" && [[ $held -ef /proc/self/fd/$JOURNAL_INSTALL_FD ]]; then
+                rm -f -- "$held"
+            else
+                return_held_journal_settings
+            fi
+        else
+            warn "Preserving journal settings updated during this run at $JOURNAL_FILE."
+        fi
     fi
 }
 
@@ -419,16 +455,36 @@ rollback_configuration() {
 
 # Roll back unfinished changes on exit and retain backups if rollback fails.
 finish_configuration() {
-    local status=$1
+    local status=$1 keep_backups=0 held
     trap - EXIT
     if (( CONFIG_IN_PROGRESS )); then
-        if ! rollback_configuration; then
+        if rollback_configuration; then
+            warn 'Restored the previous logging configuration.'
+        else
             warn "Configuration rollback was incomplete. Backups are in $WORK_DIR/previous until reboot."
-            exit 1
+            status=1
+            keep_backups=1
         fi
-        warn 'Restored the previous logging configuration.'
     fi
-    rm -rf -- "$WORK_DIR" || warn "Could not remove staging directory $WORK_DIR."
+    if [[ -n $JOURNAL_TEMP ]]; then
+        rm -f -- "$JOURNAL_TEMP" || warn "Could not remove temporary drop-in $JOURNAL_TEMP."
+    fi
+    if [[ -n $JOURNAL_QUARANTINE ]]; then
+        held="$JOURNAL_QUARANTINE/drop-in"
+        if (( ! CONFIG_IN_PROGRESS )) && [[ $JOURNAL_ACTION == remove ]]; then
+            if owns_journal_settings "$held"; then
+                rm -f -- "$held" || warn "Could not remove the retired drop-in at $held."
+            else
+                return_held_journal_settings || status=1
+            fi
+        fi
+        if [[ ! -e $held && ! -L $held ]]; then
+            rmdir -- "$JOURNAL_QUARANTINE" || warn "Could not remove $JOURNAL_QUARANTINE."
+        fi
+    fi
+    if (( ! keep_backups )); then
+        rm -rf -- "$WORK_DIR" || warn "Could not remove staging directory $WORK_DIR."
+    fi
     exit "$status"
 }
 
@@ -440,6 +496,9 @@ stage_configuration() {
     RUNTIME_BACKED_UP=0
     TIMER_ENABLE_CHANGED=0
     JOURNAL_ACTION=
+    JOURNAL_INSTALL_FD=
+    JOURNAL_TEMP=
+    JOURNAL_QUARANTINE=
     JOURNAL_RESTARTED=0
     OLD_RSYSLOG_ACTIVE=0
     RSYSLOG_STOPPED=0
@@ -641,17 +700,25 @@ trusted_parent "/proc/self/fd/$volume_fd" && trusted_parent "$LOG_ROOT" || \
     fail "$VOLUME and its system-logs directory must be owned by root and writable only by root."
 declare -A sources=() original_filesystems=()
 declare -a pending_binds=() attempted_binds=()
+reopen_rsyslog=0
+created_restart_marker=0
 
 # Remove only mounts created by this invocation, in reverse order.
 rollback_binds() {
-    local status=$1 index src
+    local status=$1 index src busy=0
     trap - EXIT
     for (( index=${#attempted_binds[@]}-1; index>=0; index-- )); do
         src=${attempted_binds[index]}
         if mountpoint -q -- "$src" && same_directory "$src" "${sources[$src]}"; then
-            umount -- "$src" || warn "Could not undo the mount at $src. Reboot to clear it."
+            if ! umount -- "$src"; then
+                warn "Could not undo the mount at $src. Reboot to clear it."
+                busy=1
+            fi
         fi
     done
+    if (( created_restart_marker && ! busy )); then
+        rm -f -- "$RSYSLOG_PENDING" || warn 'Could not clear the rsyslog restart marker after rollback.'
+    fi
     exit "$status"
 }
 
@@ -709,12 +776,12 @@ check_open_log_files() {
     fi
 }
 
-# Schedule a reopen for a running service and distinguish an unavailable status.
-schedule_rsyslog_restart() {
+# Remember whether a reopen is needed and distinguish an unavailable status.
+check_rsyslog_for_restart() {
     local status=0
     rsyslog_running || status=$?
     case $status in
-        0) : > "$RSYSLOG_PENDING" ;;
+        0) reopen_rsyslog=1 ;;
         1) return 0 ;;
         *) fail 'Could not query rsyslog status.' ;;
     esac
@@ -729,7 +796,7 @@ trap 'rollback_binds "$?"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 if (( ${#pending_binds[@]} )) && [[ ! -e $RSYSLOG_PENDING ]]; then
-    schedule_rsyslog_restart
+    check_rsyslog_for_restart
 fi
 for src in "${pending_binds[@]}"; do
     mountpoint -q -- "$src" && fail "A mount appeared at $src during setup."
@@ -744,10 +811,14 @@ for src in "${!sources[@]}"; do
         fail "Could not verify a writable bind mount at $src."
     selected_filesystems[$src]=$(stat -fLc '%t:%i' -- "${sources[$src]}")
 done
-if (( ${#attempted_binds[@]} )) && [[ ! -e $RSYSLOG_PENDING ]]; then
-    schedule_rsyslog_restart
+if (( ${#attempted_binds[@]} && ! reopen_rsyslog )) && [[ ! -e $RSYSLOG_PENDING ]]; then
+    check_rsyslog_for_restart
 fi
 [[ $(volume_uuid "$VOLUME" "$pinned_id") == "$EXPECTED_UUID" ]] || fail "The volume at $VOLUME changed during setup."
+if (( reopen_rsyslog )) && [[ ! -e $RSYSLOG_PENDING ]]; then
+    created_restart_marker=1
+    : > "$RSYSLOG_PENDING"
+fi
 record_mounts "${!sources[@]}" || fail 'Could not remember the active log mounts.'
 trap - EXIT INT TERM
 
