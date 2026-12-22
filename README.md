@@ -94,7 +94,7 @@ After another boot with persistent logging, the list should include the previous
 
 ## Measure log writes
 
-Copy `measure-log-writes.sh` to a writable folder on the NAS. You can run it over SSH before or after relocating the logs. This command starts a one-hour measurement.
+Copy `measure-log-writes.sh` to a trusted, writable folder on the NAS outside both log trees and their backing directories on the volume. This keeps the report's own writes out of the measurement. Run it over SSH before or after relocating the logs. This command starts a one-hour measurement.
 
 ```bash
 sudo bash ./measure-log-writes.sh -t 3600
@@ -110,16 +110,20 @@ Mode: Estimated file growth (excludes overwrites)
 Report: /volume1/tools/log-writes-20261222-140000-AX1wL3.txt
 ```
 
-**You can disconnect from SSH once the report path appears.** When run with `sudo` on UGOS, the script starts a [temporary systemd service](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html). The worker writes to a unique file beside the script, then exits. It doesn't install a timer or resume after a reboot. When running without root or systemd, it uses `nohup` and `setsid`, which depend on the host's logout policy.
+**You can disconnect from SSH once the command succeeds and prints the report path.** The launcher waits up to ten seconds for the initial scan or trace setup. If it says the worker is still preparing, wait for `Started:` in the report before generating test traffic.
+
+When run with `sudo` on UGOS, the script starts a [temporary systemd service](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html). The worker writes to a unique file beside the script, then exits. It doesn't install a timer or resume after a reboot. When running without root or systemd, it uses `nohup` and `setsid`, which depend on the host's logout policy.
 
 When you reconnect, use `cat` with the printed path to read the report. A finished report ends with `Status: complete` and shows separate totals for each directory, even when they share a volume. If the worker detects a mount change or a measurement error, it records a failure. A report without a final status is still running or was interrupted.
 
 ### What the totals mean
 
-The script uses Bash and standard Linux tools, including GNU `find`, `numfmt`, `findmnt` and `mountpoint`. It selects the mode automatically. You can also specify a mode alongside `-t`.
+The script uses Bash and standard Linux tools, including GNU `find`, `numfmt`, `findmnt` and `mountpoint`. It measures the two active log directories. Programs still writing through old file handles to the hidden eMMC directories are outside the sample. You can specify a mode alongside `-t` or let the script choose.
 
 - **`--trace`** requires [bpftrace](https://bpftrace.org/docs/0.21) on a 64-bit kernel with BTF and syscall tracepoints. It counts bytes returned by successful `write`, `writev`, `pwrite64`, `pwritev` and `pwritev2` calls to regular files, including overwrites. It checks up to 32 parent directories per file. This is the default when bpftrace and kernel BTF are available.
-- **`--growth`** is the fallback when either prerequisite is missing. It estimates file growth by sampling sizes about once a second. Renames within a tree and hard links are counted by device and inode. Overwrites, preallocated files, truncation and short-lived files can hide writes. Moving files into a tree can inflate the estimate.
+- **`--growth`** is the fallback when bpftrace or kernel BTF is missing. It adds positive changes in file size between scans, usually about a second apart. Each tree counts a given device and inode once per scan, so renaming a file within the tree doesn't count it twice. Hard links across trees count in both. Sparse files, preallocation and files moved into a tree can inflate totals. Overwrites, truncation and short-lived files can hide writes.
+
+The final growth scan starts at or after the requested deadline. Large trees can take longer to scan and include some later writes. If a trace fails, the report records the failure. Run again with `--growth` if tracing is unsupported on your NAS.
 
 **Neither mode measures physical eMMC writes.** Memory-mapped updates, including much of journald's activity, can go undetected. A low total doesn't rule out heavy journal activity. Use the same mode for before-and-after comparisons.
 

@@ -122,6 +122,17 @@ location() {
     return 1
 }
 
+# Keep the script's report out of both trees, including their volume paths.
+check_report_directory() {
+    local dir=$PWD
+    while [[ -n $dir ]]; do
+        if [[ $dir -ef /proc/self/fd/8 || $dir -ef /proc/self/fd/9 ]]; then
+            fail 'Move the script outside both log trees so the report cannot count its own writes.'
+        fi
+        dir=${dir%/*}
+    done
+}
+
 # --- 3. Trace logical writes with bpftrace ---
 
 # Count successful write-family calls by tree, including in-place overwrites.
@@ -129,7 +140,7 @@ location() {
 # in its file descriptor table is 8 bytes. Compare ancestor dentries so writes
 # via either the bind or the original volume path count toward the same tree.
 trace_writes() {
-    local program output key value complete=0 linux= ugos=
+    local program input pid key value complete=0 linux= ugos= partial=0
     program=$(cat <<'BPF'
 // Start counting when the sleep command supplied with -c goes to sleep.
 // Only the timer probes filter by child PID. Writers can be any process.
@@ -149,6 +160,7 @@ tracepoint:syscalls:sys_enter_clock_nanosleep
         @linux_bytes = sum(0);
         @ugos_bytes = sum(0);
         @running = 1;
+        printf("READY\n");
     }
 }
 
@@ -221,18 +233,37 @@ END {
 }
 BPF
 )
-    output=$(bpftrace -q -e "$program" -c "sleep $seconds") ||
-        fail 'Tracing failed. Check bpftrace permissions and syscall tracepoint support.'
+    # Stream the readiness signal as soon as the probes are attached. A
+    # command substitution would buffer it until the measurement ended.
+    exec {input}< <(BPFTRACE_MISSING_PROBES=error bpftrace -q -B line -e "$program" -c "sleep $seconds" 2>&1)
+    pid=$!
     while read -r key value; do
+        if [[ $key == READY ]]; then
+            printf 'Started: %(%FT%T%z)T\n' -1
+            continue
+        fi
+        # Older bpftrace versions can warn and continue with only some
+        # probes attached. A missing entry or exit would invalidate totals.
+        if [[ $key != @* ]]; then
+            [[ -n $key ]] || continue
+            printf '%s %s\n' "$key" "$value" >&2
+            case "${key,,} ${value,,}" in
+                attaching\ *\ probes*) ;;
+                *attach*|*skipping*probe*|*probe*not*found*) partial=1 ;;
+            esac
+            continue
+        fi
         [[ $value =~ ^[0-9]+$ ]] || continue
         case $key in
             @linux_bytes:) linux=$value ;;
             @ugos_bytes:) ugos=$value ;;
             @completed:) complete=$value ;;
         esac
-    done <<< "$output"
+    done <&"$input"
+    exec {input}<&-
+    wait "$pid" || fail 'Tracing failed. Check bpftrace permissions and syscall tracepoint support.'
     # Missing counters indicate an incomplete trace, even on a clean exit.
-    [[ $complete == 1 && -n $linux && -n $ugos ]] ||
+    [[ $partial == 0 && $complete == 1 && -n $linux && -n $ugos ]] ||
         fail 'Incomplete trace. No totals are available.'
     totals[8]=$linux
     totals[9]=$ugos
@@ -284,25 +315,32 @@ uptime_ticks() {
 # Sample positive file-size changes roughly once a second until the deadline.
 measure_growth() {
     local -A first=() second=()
-    local ticks deadline remaining delay swap=0
+    local ticks deadline next remaining delay scan_start swap=0
     snapshot second first baseline
+    printf 'Started: %(%FT%T%z)T\n' -1
     uptime_ticks
     deadline=$((ticks + seconds * 100))
-    while (( ticks < deadline )); do
-        remaining=$((deadline - ticks))
-        if (( remaining >= 100 )); then
-            sleep 1
-        else
-            printf -v delay '0.%02d' "$remaining"
+    next=$((ticks + 100))
+    while :; do
+        remaining=$((next - ticks))
+        if (( remaining > 0 )); then
+            printf -v delay '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
             sleep "$delay"
         fi
         check_mounts
+        uptime_ticks
+        scan_start=$ticks
         if (( swap )); then
             snapshot second first count
         else
             snapshot first second count
         fi
+        # Even if the scan ran past the deadline, files near the start of
+        # the walk may still be missing the last writes of the interval.
+        if (( scan_start >= deadline )); then break; fi
         swap=$((1 - swap))
+        next=$((scan_start + 100))
+        if (( next > deadline )); then next=$deadline; fi
         uptime_ticks
     done
 }
@@ -327,12 +365,12 @@ measure() {
     # Record unexpected exits until both totals and the completion marker
     # have been written. The success path removes this trap.
     trap 'printf "\nStatus: failed (exit %d)\n" "$?"' EXIT
+    printf 'Worker PID: %d\n' "$BASHPID"
     open_logs
     # UGOS may have mounted a volume between the initial summary and startup.
     [[ ${identities[8]} == "$3" && ${identities[9]} == "$4" ]] ||
         fail 'The log mounts changed before the measurement started.'
     check_mounts
-    printf 'Started: %(%FT%T%z)T\n' -1
     if [[ $mode == trace ]]; then
         printf 'Memory-mapped writes and physical device traffic are excluded.\n'
         trace_writes
@@ -384,9 +422,27 @@ launch() {
     fi
 }
 
+# A successful fork alone doesn't mean the baseline or trace is ready.
+# Slow initialization can continue after the launcher disconnects.
+wait_for_start() {
+    local attempt
+    for ((attempt=0; attempt<100; attempt++)); do
+        if grep -qE '^(Started|Status):' /proc/self/fd/4; then
+            if grep -q '^Status: failed' /proc/self/fd/4; then return 1; fi
+            return 0
+        fi
+        sleep 0.1
+    done
+    if ! grep -q '^Worker PID:' /proc/self/fd/4; then
+        printf 'Status: worker startup unconfirmed\n' >&4
+        return 1
+    fi
+    printf 'Worker still preparing. Check the report for the Started line before testing.\n' >&2
+}
+
 # Parse and validate before detaching, including the interactive duration.
 main() {
-    local seconds= mode=auto script report identity stamp label fd unit=seconds
+    local seconds= mode=auto script report identity stamp label fd unit=seconds failed=0
     local -a locations
     while (( $# )); do
         case $1 in
@@ -431,6 +487,7 @@ main() {
     script=$(readlink -f -- "${BASH_SOURCE[0]}")
     cd -- "${script%/*}/"
     open_logs
+    check_report_directory
     for fd in 8 9; do
         locations[fd]=$(location "$fd") || fail "Could not identify the mount for ${paths[fd]}."
     done
@@ -450,17 +507,22 @@ main() {
         printf 'Mode: %s\n' "$label"
     } >&4
     cat /proc/self/fd/4
-    # Keep the report private but readable by the SSH user who invoked sudo.
-    if [[ $EUID == 0 && ${SUDO_UID-} =~ ^[0-9]+$ && ${SUDO_GID-} =~ ^[0-9]+$ ]]; then
-        chown -- "$SUDO_UID:$SUDO_GID" /proc/self/fd/4
-    fi
 
     # Pass the report identity and both mount identities to the worker.
     # It checks all three before taking a sample.
     if ! launch "$report" "$identity" "$seconds" "$mode" "${identities[8]}" "${identities[9]}"; then
         printf 'Status: failed to launch\n' >&4
-        fail 'Could not launch the detached worker.'
+        failed=1
+    elif ! wait_for_start; then
+        failed=1
     fi
+    # Let the worker open the private report before handing it to the SSH
+    # user. Linux can deny root a second open in a shared sticky directory.
+    if [[ $EUID == 0 && ${SUDO_UID-} =~ ^[0-9]+$ && ${SUDO_GID-} =~ ^[0-9]+$ ]]; then
+        chown -- "$SUDO_UID:$SUDO_GID" /proc/self/fd/4
+    fi
+    [[ $report -ef /proc/self/fd/4 ]] || fail 'The report path changed during launch.'
+    (( failed == 0 )) || fail "Worker failed. See $PWD/$report"
     printf 'Report: %s/%s\n' "${PWD%/}" "$report"
 }
 
