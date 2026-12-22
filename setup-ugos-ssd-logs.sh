@@ -215,7 +215,10 @@ inspect_mounts() {
     for pair in "${LOG_PAIRS[@]}"; do
         src=${pair%%:*}
         suffix=${pair#*:}
-        [[ -z $VOLUME || -d $src ]] || fail "Missing source directory: $src"
+        if [[ -n $VOLUME ]]; then
+            [[ ! -L $src ]] || fail "Source directory cannot be a symlink: $src"
+            [[ -d $src ]] || fail "Missing source directory: $src"
+        fi
         mountpoint -q -- "$src" || continue
         if [[ -n $VOLUME ]] && same_directory "$src" "$LOG_ROOT/$suffix" 2>/dev/null; then
             writable_mount "$src" || fail "Existing log mount at $src is read-only or stacked."
@@ -571,7 +574,7 @@ fi
 # Stage 4. Validate the selected volume and current log mounts
 # Recheck the UUID from the menu and check for conflicting mounts or a custom
 # journal drop-in before preparing the destination.
-for bin in mount umount systemd-analyze chown chmod find readlink; do
+for bin in mount umount systemd-analyze chown chmod find readlink getfacl; do
     command -v "$bin" >/dev/null 2>&1 || fail "Required command not found: $bin"
 done
 [[ $(cp --help 2>&1) == *--attributes-only* ]] || \
@@ -602,6 +605,25 @@ info "Verified volume at $VOLUME (UUID: $VOLUME_UUID)"
 
 # Stage 5. Prepare the log directories on the selected volume
 # Set up both destinations before installing the boot helper.
+
+# An inherited default ACL can change access even when the file mode matches.
+# A reused directory may keep a matching default if no entries will inherit it.
+check_default_acl() {
+    local dst=$1 src=${2-} acl original= path=$VOLUME entry target
+    [[ $dst == . ]] || path+="/$dst"
+    acl=$(getfacl -cpdn -- "$dst") || fail "Could not read the default ACL on $path."
+    [[ -n $acl ]] || return 0
+    if [[ -n $src ]]; then
+        original=$(getfacl -cpdn -- "$src") || fail "Could not read the default ACL on $src."
+    fi
+    [[ $acl == "$original" ]] || fail "A default ACL on $path could change log permissions."
+
+    # Even matching defaults can override permissions on files that predate them.
+    for entry in "$src"/*; do
+        target="$dst/${entry##*/}"
+        [[ -e $target || -L $target ]] || fail "A new entry in $path could inherit its default ACL."
+    done
+}
 
 # Copy a directory header with its metadata and leave its entries in place.
 copy_directory_metadata() {
@@ -639,7 +661,7 @@ prepare_dir() {
     if [[ -n $COPY_SKIP_OPTION ]]; then
         cp -a --attributes-only "$COPY_SKIP_OPTION" -- "$src/." "$dst/"
     else
-        (shopt -s dotglob nullglob; copy_missing_log_entries "$src" "$dst")
+        copy_missing_log_entries "$src" "$dst"
     fi
     info "Prepared $VOLUME/$dst"
 }
@@ -657,8 +679,26 @@ prepare_dir() {
         log_directory_ok "$path" || fail "Expected a regular directory at $VOLUME/$path."
     done
     check_nested_log_mounts "/proc/self/fd/$volume_fd/system-logs"
-    mkdir -p -- system-logs
+    if [[ ! -d system-logs ]]; then
+        check_default_acl .
+        mkdir -- system-logs
+    fi
     trusted_parent system-logs || fail "$LOG_ROOT must be owned by root and writable only by root."
+    check_default_acl system-logs
+    # Include hidden entries and let unmatched globs expand to nothing.
+    shopt -s dotglob nullglob
+    # Check reused directories in both trees before copying into either one.
+    for pair in "${LOG_PAIRS[@]}"; do
+        src=${pair%%:*}
+        dst="system-logs/${pair#*:}"
+        [[ -d $dst ]] || continue
+        same_directory "$src" "$dst" && continue
+        find "$dst" -type d -print0 | while IFS= read -r -d '' dir; do
+            original="$src${dir#"$dst"}"
+            [[ -d $original && ! -L $original ]] || continue
+            check_default_acl "$dir" "$original"
+        done
+    done
     for pair in "${LOG_PAIRS[@]}"; do
         prepare_dir "${pair%%:*}" "system-logs/${pair#*:}"
     done
@@ -827,7 +867,7 @@ if [[ -e $RSYSLOG_PENDING ]]; then
     if systemctl restart rsyslog.service; then
         rm -f -- "$RSYSLOG_PENDING" || warn 'Could not clear the rsyslog restart marker.'
     else
-        warn 'rsyslog did not restart. The timer will retry.'
+        warn 'rsyslog did not restart. The timer will retry after verifying the volume and both mounts.'
     fi
 fi
 
@@ -931,7 +971,7 @@ for pair in "${LOG_PAIRS[@]}"; do
 done
 info "Verified both log bind mounts on $VOLUME."
 if [[ -e $RSYSLOG_PENDING ]]; then
-    warn 'The rsyslog restart is pending. The timer will retry.'
+    warn 'The rsyslog restart is pending. The timer will retry after verifying the volume and both mounts.'
 fi
 if [[ -s $STALE_WRITERS ]]; then
     warn "Some log writers still need to reopen their files. See journalctl -u ${SERVICE_FILE##*/}."

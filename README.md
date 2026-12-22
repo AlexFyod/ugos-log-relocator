@@ -34,11 +34,17 @@ UGOS still writes to eMMC, and file logs can land there during boot before the s
 
 3. Enter the number for a mounted, writable Btrfs or ext4 volume under `/volume*`, choose **Default eMMC** to return file logging to eMMC, or choose **Cancel** to exit. Reboot when the script prompts you to apply a volume switch or return to eMMC.
 
-The volume root and its `system-logs` directory must be owned by root, with write access restricted to root. `system-logs` and its `var-log` and `ugreen-log` subdirectories must be ordinary directories. The installer rejects symlinks and separate mounts at those paths. Keep both the original and destination log directories free of nested mounts.
+Both `/var/log` and `/var/ugreen/log` must be directories. Volume setup rejects symlinks at either path. The volume root and its `system-logs` directory must be owned by root, with write access restricted to root. The installer rejects symlinks and separate mounts at `system-logs`, `var-log`, and `ugreen-log`. Keep both the original and destination log directories free of nested mounts.
+
+Volume setup requires `getfacl` to check for default access control lists (ACLs) that could change who can read new logs. The `system-logs` directory must have no default ACL. If the installer needs to create it, the volume root must have no default ACL either.
+
+An existing destination directory can keep its default ACL if it matches the source directory's default and the installer won't create any entries directly inside it. Otherwise, setup stops before copying either log tree. To inspect the directory named in the error, run `getfacl -d /volume1/system-logs` with the appropriate path.
 
 The installer uses GNU `cp` to prepare the log directories. On GNU coreutils 9.2, it also uses GNU `tar` to preserve directory metadata.
 
-After applying the mounts, the helper restarts rsyslog if it is running or still starting. It checks for writable log files that processes visible to the helper still have open on the previous filesystem. The timer retries a failed rsyslog restart. If the helper reports an old writable log handle, have the affected service reopen its logs or restart it after the mounts are active. To see the helper's messages for the current boot, run `sudo journalctl -b -u ugos-ssd-logs.service`.
+After applying the mounts, the helper restarts rsyslog if it is running or still starting. If the restart fails, the timer retries it on the next run that verifies the selected volume and both bind mounts.
+
+The helper also checks for writable log files that processes visible to it still have open on the previous filesystem. If it reports an old writable log handle, have the affected service reopen its logs or restart it after the mounts are active. To see the helper's messages for the current boot, run `sudo journalctl -b -u ugos-ssd-logs.service`.
 
 ### Return to eMMC
 
