@@ -16,6 +16,9 @@ MOUNT_SCRIPT=/usr/local/sbin/ugos-ssd-logs.sh
 SERVICE_FILE=/etc/systemd/system/ugos-ssd-logs.service
 TIMER_FILE=/etc/systemd/system/ugos-ssd-logs.timer
 JOURNAL_FILE=/etc/systemd/journald.conf.d/99-ugos-log-relocator.conf
+# This later-sorting override disappears at reboot, before UGOS mounts storage.
+VOLUME_JOURNAL=/run/systemd/journald.conf.d/99-ugos-log-volume.conf
+RAM_RESTART_PENDING=/run/ugos-ssd-logs-journal-pending
 LEGACY_JOURNAL_FILE=/etc/systemd/journald.conf.d/99-emmc.conf
 RSYSLOG_PENDING=/run/ugos-ssd-logs-rsyslog-pending
 STALE_WRITERS=/run/ugos-ssd-logs-stale-writers
@@ -99,6 +102,22 @@ choose_destination() {
             'Cancel') return 1 ;;
             '') printf 'Enter a number from the menu.\n' >&2 ;;
             *) VOLUME=$choice; VOLUME_UUID=${uuids[$choice]}; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Choose how long to keep the journal, independently of plain-text log storage.
+choose_journal() {
+    local choice COLUMNS=1 PS3='Select journal storage by number: '
+    local ram='RAM (256M, cleared on reboot)' disk="$VOLUME (512M, persistent)"
+    printf '\nWhere should the systemd journal be stored?\n' >&2
+    select choice in "$ram" "$disk" 'Cancel'; do
+        case $choice in
+            "$ram") JOURNAL_MODE=volatile; return 0 ;;
+            "$disk") JOURNAL_MODE=persistent; return 0 ;;
+            'Cancel') return 1 ;;
+            *) printf 'Enter a number from the menu.\n' >&2 ;;
         esac
     done
     return 1
@@ -235,7 +254,7 @@ inspect_mounts() {
     done
 }
 
-# Print the journald drop-in used for volume logging.
+# Start every boot in RAM. Keep this identical to earlier installations.
 journal_settings() {
     cat <<'JOURNAL'
 # Managed by ugos-log-relocator.
@@ -246,6 +265,22 @@ ForwardToSyslog=yes
 JOURNAL
 }
 
+# Override only storage and its disk limit for the rest of this boot.
+volume_journal_settings() {
+    cat <<'JOURNAL'
+# Managed by ugos-log-relocator.
+[Journal]
+Storage=persistent
+SystemMaxUse=512M
+JOURNAL
+}
+
+# Recognize the temporary override without taking ownership of user edits.
+owns_volume_journal() {
+    local file=${1:-$VOLUME_JOURNAL}
+    [[ -f $file && ! -L $file ]] && cmp -s -- "$file" <(volume_journal_settings)
+}
+
 # Check for a regular drop-in with settings that exactly match the installer's.
 owns_journal_settings() {
     local file=${1:-$JOURNAL_FILE}
@@ -254,6 +289,9 @@ owns_journal_settings() {
 
 # Allow a new journal drop-in or the installer's unchanged content.
 check_journal_settings() {
+    if [[ -e $VOLUME_JOURNAL || -L $VOLUME_JOURNAL ]]; then
+        owns_volume_journal || fail "Existing journal drop-in has custom settings: $VOLUME_JOURNAL"
+    fi
     if [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]]; then
         owns_journal_settings || fail "Existing journal drop-in has custom settings: $JOURNAL_FILE"
     fi
@@ -305,7 +343,10 @@ backup_configuration() {
 
 # Snapshot helper state only after its timer and service have stopped.
 backup_runtime() {
-    backup_files "$RSYSLOG_PENDING" "$STALE_WRITERS" "$MOUNT_RECORD"
+    backup_files "$RSYSLOG_PENDING" "$STALE_WRITERS" "$MOUNT_RECORD" "$RAM_RESTART_PENDING"
+    if owns_volume_journal && recorded_mount /var/log; then
+        OLD_VOLUME_JOURNAL=1
+    fi
     RUNTIME_BACKED_UP=1
 }
 
@@ -353,6 +394,63 @@ return_held_journal_settings() {
         warn "Journal settings preserved at $held because they could not be returned to $JOURNAL_FILE."
         [[ -e $JOURNAL_FILE || -L $JOURNAL_FILE ]]
     fi
+}
+
+# Publish a complete per-boot override without replacing an existing entry.
+enable_volume_journal() {
+    local temporary
+    owns_volume_journal && return 0
+    mkdir -p -- "${VOLUME_JOURNAL%/*}" || return 1
+    temporary=$(mktemp "$VOLUME_JOURNAL.XXXXXX") || return 1
+    if volume_journal_settings > "$temporary" && ln -T -- "$temporary" "$VOLUME_JOURNAL"; then
+        rm -f -- "$temporary"
+        return
+    fi
+    rm -f -- "$temporary"
+    return 1
+}
+
+# Recheck the actual entry moved aside before discarding a runtime override.
+disable_volume_journal() {
+    local JOURNAL_FILE=$VOLUME_JOURNAL JOURNAL_QUARANTINE= held
+    [[ -e $VOLUME_JOURNAL || -L $VOLUME_JOURNAL ]] || return 0
+    owns_volume_journal && hold_journal_settings || return 1
+    held="$JOURNAL_QUARANTINE/drop-in"
+    if owns_volume_journal "$held"; then
+        rm -f -- "$held" || return 1
+    else
+        return_held_journal_settings || return 1
+    fi
+    rmdir -- "$JOURNAL_QUARANTINE" || return 1
+    [[ ! -e $VOLUME_JOURNAL && ! -L $VOLUME_JOURNAL ]]
+}
+
+# Refuse a journal path that could redirect writes outside the verified bind.
+journal_path_ok() {
+    local root=$1/journal machine file
+    machine=$(< /etc/machine-id) || return 1
+    [[ $machine =~ ^[0-9a-f]{32}$ ]] && log_directory_ok "$root" &&
+        log_directory_ok "$root/$machine" || return 1
+    # Persistent mode may also open separate user journals.
+    for file in "$root/$machine"/*.journal; do
+        [[ ! -L $file && ( ! -e $file || -f $file ) ]] || return 1
+    done
+}
+
+# A successful flush alone doesn't tell us whether journald accepted the override.
+volume_journal_active() {
+    local pid fd machine file found=1
+    machine=$(< /etc/machine-id) || return 1
+    file="$1/journal/$machine/system.journal"
+    [[ -f $file ]] || return 1
+    pid=$(systemctl show --property=MainPID --value systemd-journald.service) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    for fd in /proc/"$pid"/fd/*; do
+        # While both files are open journald still prefers the runtime journal.
+        [[ $fd -ef /run/log/journal/$machine/system.journal ]] && return 1
+        [[ $fd -ef $file ]] && found=0
+    done
+    return "$found"
 }
 
 # Hold a matching drop-in until the restore transaction commits.
@@ -421,9 +519,13 @@ rollback_configuration() {
     local file saved failed=0
     local -a files=("${CONFIG_FILES[@]}")
     if (( RUNTIME_BACKED_UP )); then
-        files+=("$RSYSLOG_PENDING" "$STALE_WRITERS" "$MOUNT_RECORD")
+        files+=("$RSYSLOG_PENDING" "$STALE_WRITERS" "$MOUNT_RECORD" "$RAM_RESTART_PENDING")
     fi
     stop_redirection || failed=1
+    # Release the journal's open files before trying to undo a new bind.
+    if (( JOURNAL_RESTARTED )) && owns_volume_journal; then
+        disable_volume_journal && systemctl restart systemd-journald.service || failed=1
+    fi
     rollback_activation_mounts || failed=1
     if (( TIMER_ENABLE_CHANGED )) && [[ -f $TIMER_FILE ]]; then
         systemctl disable "${TIMER_FILE##*/}" || failed=1
@@ -446,6 +548,13 @@ rollback_configuration() {
     fi
     if (( JOURNAL_RESTARTED )); then
         systemctl restart systemd-journald.service || failed=1
+        if (( OLD_VOLUME_JOURNAL )); then
+            # Let the restored helper revalidate the old UUID and both writable
+            # binds before returning to disk, just as on a normal boot.
+            recorded_mount /var/log && recorded_mount /var/ugreen/log &&
+                systemctl start "${SERVICE_FILE##*/}" && owns_volume_journal &&
+                volume_journal_active /var/log || failed=1
+        fi
     fi
     if (( OLD_RSYSLOG_ACTIVE || RSYSLOG_STOPPED )) && ! rsyslog_running; then
         systemctl start rsyslog.service || failed=1
@@ -503,6 +612,7 @@ stage_configuration() {
     JOURNAL_TEMP=
     JOURNAL_QUARANTINE=
     JOURNAL_RESTARTED=0
+    OLD_VOLUME_JOURNAL=0
     OLD_RSYSLOG_ACTIVE=0
     RSYSLOG_STOPPED=0
     trap 'finish_configuration "$?"' EXIT
@@ -515,7 +625,8 @@ stage_configuration() {
 restore_emmc() {
     local file
     # Existing binds disappear at reboot, after services release their log files.
-    if [[ -e $TIMER_FILE || -e $SERVICE_FILE || -e $MOUNT_SCRIPT || -e $UUID_FILE ]] || owns_journal_settings; then
+    if [[ -e $TIMER_FILE || -e $SERVICE_FILE || -e $MOUNT_SCRIPT || -e $UUID_FILE ]] ||
+        owns_journal_settings || owns_volume_journal; then
         CONFIG_FILES=("$TIMER_FILE" "$SERVICE_FILE" "$MOUNT_SCRIPT" "$UUID_FILE")
         stage_configuration
         backup_configuration
@@ -534,7 +645,10 @@ restore_emmc() {
         remove_journal_settings
         systemctl daemon-reload
         CONFIG_IN_PROGRESS=0
-        rm -f -- "$RSYSLOG_PENDING" "$STALE_WRITERS" || warn 'Could not clear the runtime log status.'
+        if owns_volume_journal; then
+            disable_volume_journal || warn "Could not remove $VOLUME_JOURNAL. Reboot to clear it."
+        fi
+        rm -f -- "$RSYSLOG_PENDING" "$STALE_WRITERS" "$RAM_RESTART_PENDING" || warn 'Could not clear the runtime log status.'
         REBOOT_REQUIRED=1
     else
         inspect_mounts
@@ -554,7 +668,7 @@ restore_emmc() {
 # Stage 2. Choose the log destination and lock the installer
 # List eligible /volume* mountpoints alongside default eMMC and Cancel.
 # Take the lock after the choice so only one installer changes the setup.
-if ! choose_destination; then
+if ! choose_destination || { [[ -n $VOLUME ]] && ! choose_journal; }; then
     info 'Cancelled. No changes were made.'
     exit 0
 fi
@@ -577,6 +691,9 @@ fi
 for bin in mount umount systemd-analyze chown chmod find readlink getfacl; do
     command -v "$bin" >/dev/null 2>&1 || fail "Required command not found: $bin"
 done
+if [[ $JOURNAL_MODE == persistent ]]; then
+    command -v journalctl >/dev/null || fail 'Persistent storage requires journalctl.'
+fi
 [[ $(cp --help 2>&1) == *--attributes-only* ]] || \
     fail 'GNU cp with --attributes-only is required to preserve log layouts without copying log contents.'
 # Prefer a skip mode that reports success when the destination already exists.
@@ -587,11 +704,15 @@ else
     cp_version=$(LC_ALL=C cp --version)
     case ${cp_version%%$'\n'*} in
         'cp (GNU coreutils) 9.2'|'cp (GNU coreutils) 9.2'[.-]*)
-            [[ $(LC_ALL=C tar --version 2>/dev/null) == 'tar (GNU tar)'* ]] || \
-                fail 'GNU tar is required to preserve directory metadata with GNU cp 9.2.'
             COPY_SKIP_OPTION=
             ;;
     esac
+fi
+
+# The per-entry copy also lets us leave binary journals entirely to journald.
+if [[ -z $COPY_SKIP_OPTION || -e /var/log/journal || -L /var/log/journal ]]; then
+    [[ $(LC_ALL=C tar --version 2>/dev/null) == 'tar (GNU tar)'* ]] || \
+        fail 'GNU tar is required to preserve directory metadata during selective copying.'
 fi
 
 [[ $(volume_uuid "$VOLUME") == "$VOLUME_UUID" ]] || fail "The mounted filesystem at $VOLUME changed. Select the volume again."
@@ -620,6 +741,7 @@ check_default_acl() {
 
     # Even matching defaults can override permissions on files that predate them.
     for entry in "$src"/*; do
+        [[ $entry != /var/log/journal ]] || continue
         target="$dst/${entry##*/}"
         [[ -e $target || -L $target ]] || fail "A new entry in $path could inherit its default ACL."
     done
@@ -633,12 +755,15 @@ copy_directory_metadata() {
         tar "${metadata[@]}" --overwrite-dir --numeric-owner -C "$dst" -xpf -
 }
 
-# Merge missing entries on coreutils 9.2, where a skipped copy returns an error.
+# Merge missing entries without creating invalid empty journal files.
 copy_missing_log_entries() {
     local src=$1 dst=$2 entry target
     for entry in "$src"/*; do
+        [[ $entry != /var/log/journal ]] || continue
         target="$dst/${entry##*/}"
-        if [[ ! -e $target && ! -L $target ]]; then
+        if [[ -n $COPY_SKIP_OPTION ]]; then
+            cp -a --attributes-only "$COPY_SKIP_OPTION" -T -- "$entry" "$target"
+        elif [[ ! -e $target && ! -L $target ]]; then
             cp -a --attributes-only --no-clobber -T -- "$entry" "$target"
         elif [[ -d $entry && ! -L $entry ]]; then
             [[ -d $target && ! -L $target ]] || fail "Expected a directory at $target."
@@ -658,10 +783,10 @@ prepare_dir() {
     mkdir -p "$dst"
     chown --reference="$src" "$dst"
     chmod --reference="$src" "$dst"
-    if [[ -n $COPY_SKIP_OPTION ]]; then
-        cp -a --attributes-only "$COPY_SKIP_OPTION" -- "$src/." "$dst/"
-    else
+    if [[ -z $COPY_SKIP_OPTION || ( $src == /var/log && ( -e $src/journal || -L $src/journal ) ) ]]; then
         copy_missing_log_entries "$src" "$dst"
+    else
+        cp -a --attributes-only "$COPY_SKIP_OPTION" -- "$src/." "$dst/"
     fi
     info "Prepared $VOLUME/$dst"
 }
@@ -679,6 +804,9 @@ prepare_dir() {
         log_directory_ok "$path" || fail "Expected a regular directory at $VOLUME/$path."
     done
     check_nested_log_mounts "/proc/self/fd/$volume_fd/system-logs"
+    if [[ $JOURNAL_MODE == persistent ]]; then
+        journal_path_ok system-logs/var-log || fail "Invalid journal path on $VOLUME or missing machine ID."
+    fi
     if [[ ! -d system-logs ]]; then
         check_default_acl .
         mkdir -- system-logs
@@ -693,7 +821,7 @@ prepare_dir() {
         dst="system-logs/${pair#*:}"
         [[ -d $dst ]] || continue
         same_directory "$src" "$dst" && continue
-        find "$dst" -type d -print0 | while IFS= read -r -d '' dir; do
+        find "$dst" -path system-logs/var-log/journal -prune -o -type d -print0 | while IFS= read -r -d '' dir; do
             original="$src${dir#"$dst"}"
             [[ -d $original && ! -L $original ]] || continue
             check_default_acl "$dir" "$original"
@@ -712,12 +840,53 @@ CONFIG_FILES=("$MOUNT_SCRIPT" "$UUID_FILE" "$SERVICE_FILE" "$TIMER_FILE")
 staged="$WORK_DIR/staged"
 {
     printf '#!/usr/bin/env bash\nset -euo pipefail\numask 077\nVOLUME=%q\n' "$VOLUME"
+    printf 'JOURNAL_MODE=%q\nJOURNAL_FILE=%q\nVOLUME_JOURNAL=%q\n' "$JOURNAL_MODE" "$JOURNAL_FILE" "$VOLUME_JOURNAL"
+    printf 'RAM_RESTART_PENDING=%q\n' "$RAM_RESTART_PENDING"
     printf 'UUID_FILE=%q\nRSYSLOG_PENDING=%q\nSTALE_WRITERS=%q\nMOUNT_RECORD=%q\n' \
         "$UUID_FILE" "$RSYSLOG_PENDING" "$STALE_WRITERS" "$MOUNT_RECORD"
     declare -p LOG_PAIRS
     declare -f volume_uuid fd_mount_id log_directory_ok trusted_parent same_directory writable_mount check_nested_log_mounts \
         mount_identity record_mounts rsyslog_running warn fail
+    declare -f journal_settings owns_journal_settings volume_journal_settings owns_volume_journal \
+        hold_journal_settings return_held_journal_settings enable_volume_journal disable_volume_journal \
+        journal_path_ok volume_journal_active
     cat <<'MOUNT_HELPER'
+# Return to the boot default if storage disappears or activation fails.
+use_ram_journal() {
+    if owns_volume_journal; then
+        : > "$RAM_RESTART_PENDING" || return 1
+        disable_volume_journal || return 1
+    fi
+    [[ -e $RAM_RESTART_PENDING ]] || return 0
+    if ! systemctl restart systemd-journald.service; then
+        warn 'Could not return journald to RAM. The timer will retry.'
+        return 1
+    fi
+    rm -f -- "$RAM_RESTART_PENDING"
+}
+
+# Recheck storage across potentially slow service restarts and flushes.
+volume_and_binds_ready() {
+    local src
+    for src in "${!sources[@]}"; do
+        same_directory "$src" "${sources[$src]}" && writable_mount "$src" || return 1
+    done
+    [[ $(volume_uuid "$VOLUME" "$pinned_id") == "$EXPECTED_UUID" ]]
+}
+
+# Enable persistence only on verified mounts. Leave healthy journals alone.
+use_volume_journal() {
+    local log_dir=${sources[/var/log]}
+    owns_journal_settings && journal_path_ok "$log_dir" && volume_and_binds_ready || return 1
+    if owns_volume_journal && volume_journal_active "$log_dir"; then
+        return 0
+    fi
+    enable_volume_journal && systemctl restart systemd-journald.service &&
+        volume_and_binds_ready && journal_path_ok "$log_dir" && journalctl --flush &&
+        volume_journal_active "$log_dir" && volume_and_binds_ready
+}
+
+trap 'use_ram_journal' EXIT
 if [[ ! -s "$UUID_FILE" ]]; then
     fail 'Volume UUID configuration is missing.'
 fi
@@ -747,6 +916,7 @@ created_restart_marker=0
 rollback_binds() {
     local status=$1 index src busy=0
     trap - EXIT
+    use_ram_journal || status=1
     for (( index=${#attempted_binds[@]}-1; index>=0; index-- )); do
         src=${attempted_binds[index]}
         if mountpoint -q -- "$src" && same_directory "$src" "${sources[$src]}"; then
@@ -860,7 +1030,23 @@ if (( reopen_rsyslog )) && [[ ! -e $RSYSLOG_PENDING ]]; then
     : > "$RSYSLOG_PENDING"
 fi
 record_mounts "${!sources[@]}" || fail 'Could not remember the active log mounts.'
-trap - EXIT INT TERM
+trap 'use_ram_journal' EXIT
+trap - INT TERM
+
+# Keep verified binds even if journald cannot switch yet. Retry on the timer.
+if [[ $JOURNAL_MODE == persistent ]]; then
+    if use_volume_journal; then
+        rm -f -- "$RAM_RESTART_PENDING"
+        echo 'Persistent journal verified on the selected volume.'
+    else
+        use_ram_journal || exit 1
+        volume_and_binds_ready || fail 'Log mounts changed during journal activation. The timer will retry.'
+        warn 'Could not verify the persistent journal. The timer will retry.'
+    fi
+else
+    use_ram_journal || exit 1
+fi
+trap - EXIT
 
 # Retry a recorded restart even if the previous attempt left rsyslog inactive.
 if [[ -e $RSYSLOG_PENDING ]]; then
@@ -883,7 +1069,7 @@ printf '%s\n' "$VOLUME_UUID" > "$staged/${UUID_FILE##*/}"
 
 # Stage 7. Configure systemd and journald
 # Create a service to run the helper and a timer to check the mounts at boot
-# and retry periodically. Keep the journal in RAM with syslog forwarding.
+# and retry periodically. Start in RAM until the helper verifies both binds.
 cat > "$staged/${SERVICE_FILE##*/}" <<'SERVICE'
 [Unit]
 Description=Redirect UGOS and Linux logs to a storage volume
@@ -937,7 +1123,7 @@ TIMER_ENABLE_CHANGED=1
 systemctl enable "${TIMER_FILE##*/}"
 if (( REBOOT_REQUIRED )); then
     CONFIG_IN_PROGRESS=0
-    info "$VOLUME is selected. Reboot the NAS to switch the active log mounts."
+    info "$VOLUME is selected with a $JOURNAL_MODE journal. Reboot the NAS to switch the active log mounts."
     exit 0
 fi
 
@@ -953,7 +1139,9 @@ if rsyslog_running; then
 fi
 
 JOURNAL_RESTARTED=1
+disable_volume_journal || fail "Could not return to RAM storage. Check $VOLUME_JOURNAL."
 systemctl restart systemd-journald.service
+rm -f -- "$RAM_RESTART_PENDING"
 systemctl start "${TIMER_FILE##*/}"
 systemctl start "${SERVICE_FILE##*/}"
 
@@ -977,9 +1165,13 @@ if [[ -s $STALE_WRITERS ]]; then
     warn "Some log writers still need to reopen their files. See journalctl -u ${SERVICE_FILE##*/}."
 elif [[ ! -f $STALE_WRITERS ]]; then
     warn "The open-log check did not finish. See journalctl -u ${SERVICE_FILE##*/}."
-elif [[ ! -e $RSYSLOG_PENDING ]]; then
-    info 'Installation complete.'
 fi
-info 'Installed a journald drop-in for RAM storage and syslog forwarding.'
+if [[ $JOURNAL_MODE == volatile ]]; then
+    info 'The journal is configured for RAM storage (256M).'
+elif owns_volume_journal && volume_journal_active "$LOG_ROOT/var-log"; then
+    info "Verified persistent journal storage on $VOLUME (512M)."
+else
+    warn 'Persistent journal storage is pending. The timer will retry after verifying both mounts.'
+fi
 info 'Boot-time remounts are handled by ugos-ssd-logs.timer.'
 info 'Reboot later to verify that UGOS recreates both mounts automatically.'

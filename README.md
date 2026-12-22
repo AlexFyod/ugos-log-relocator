@@ -4,14 +4,23 @@ Redirect UGOS Pro log writes to a storage volume or restore default eMMC logging
 
 ## What it does
 
-The script uses bind mounts so programs opening either log path use the selected volume once the mounts are active. It copies the directory layout, ownership, permissions, modification times, and supported ACLs and extended attributes. It creates empty placeholders for log files missing from the destination. Symlinks keep their existing targets, which can point outside the log tree. Earlier log contents stay where they were written. An active bind mount hides the original directory's contents at the system log path.
+The script uses bind mounts so programs opening either log path use the selected volume once the mounts are active. It copies the directory layout, ownership, permissions, modification times, and supported ACLs and extended attributes. It creates empty placeholders for log files missing from the destination. It skips `/var/log/journal` so journald manages its own binary files. Symlinks keep their existing targets, which can point outside the log tree. Earlier log contents stay where they were written. An active bind mount hides the original directory's contents at the system log path.
 
 | UGOS Pro log path | Location on the selected volume |
 | --- | --- |
 | `/var/log` | `<volume>/system-logs/var-log` |
 | `/var/ugreen/log` | `<volume>/system-logs/ugreen-log` |
 
-A systemd timer reapplies the mounts after boot once the volume is available and its filesystem UUID matches. In volume mode, the script installs a journald drop-in that sets RAM storage with `RuntimeMaxUse=256M` and enables syslog forwarding. Settings in a later-sorting drop-in can take precedence. A reboot clears the in-memory journal. [systemd journal configuration and precedence](https://freedesktop.org/software/systemd/man/latest/journald.conf.html)
+A systemd timer reapplies the mounts after boot once the selected volume is available and its filesystem UUID matches. You can choose where to keep the systemd journal independently of the plain-text logs.
+
+| Journal storage | What happens after a reboot |
+| --- | --- |
+| **RAM** (`RuntimeMaxUse=256M`) | The journal starts fresh. This avoids persistent journal writes. |
+| **Selected volume** (`SystemMaxUse=512M`) | Saved entries remain available in `<volume>/system-logs/var-log/journal` for diagnosing previous boots. |
+
+Both modes start in RAM with syslog forwarding enabled. In persistent mode, the helper verifies the volume and both writable bind mounts before enabling disk storage, restarting journald and running [`journalctl --flush`](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html#--flush). It checks that journald has the system journal open on the volume. A normal timer check leaves a healthy journal running.
+
+If the volume comes up late, the journal stays in RAM until a check succeeds. A reboot or power loss before the flush can lose those buffered entries. If activation fails, the helper attempts to return to RAM and retries on a later timer run. The timer checks periodically, so it cannot detect a disconnected volume immediately.
 
 ## Why I wrote it
 
@@ -32,7 +41,9 @@ UGOS still writes to eMMC, and file logs can land there during boot before the s
    sudo bash ./setup-ugos-ssd-logs.sh
    ```
 
-3. Enter the number for a mounted, writable Btrfs or ext4 volume under `/volume*`, choose **Default eMMC** to return file logging to eMMC, or choose **Cancel** to exit. Reboot when the script prompts you to apply a volume switch or return to eMMC.
+3. Enter the number for a mounted, writable Btrfs or ext4 volume under `/volume*`, or choose **Default eMMC** to restore the original configuration.
+4. If you selected a volume, choose **1** to keep the journal in RAM or **2** to save it on that volume. You can cancel at either menu before any changes are made.
+5. Reboot when prompted to apply a volume switch or return to eMMC. To change only the journal mode, run the installer again and select the same volume.
 
 Both `/var/log` and `/var/ugreen/log` must be directories. Volume setup rejects symlinks at either path. The volume root and its `system-logs` directory must be owned by root, with write access restricted to root. The installer rejects symlinks and separate mounts at `system-logs`, `var-log`, and `ugreen-log`. Keep both the original and destination log directories free of nested mounts.
 
@@ -40,7 +51,7 @@ Volume setup requires `getfacl` to check for default access control lists (ACLs)
 
 An existing destination directory can keep its default ACL if it matches the source directory's default and the installer won't create any entries directly inside it. Otherwise, setup stops before copying either log tree. To inspect the directory named in the error, run `getfacl -d /volume1/system-logs` with the appropriate path.
 
-The installer uses GNU `cp` to prepare the log directories. On GNU coreutils 9.2, it also uses GNU `tar` to preserve directory metadata.
+The installer uses GNU `cp` to prepare the log directories. It also uses GNU `tar` to preserve directory metadata on coreutils 9.2 or when skipping an existing `/var/log/journal`. Persistent mode requires `journalctl` and a valid `/etc/machine-id`.
 
 After applying the mounts, the helper restarts rsyslog if it is running or still starting. If the restart fails, the timer retries it on the next run that verifies the selected volume and both bind mounts.
 
@@ -48,7 +59,16 @@ The helper also checks for writable log files that processes visible to it still
 
 ### Return to eMMC
 
-Run the installer again and choose **Default eMMC**. It removes the project's mount configuration. It also removes `/etc/systemd/journald.conf.d/99-ugos-log-relocator.conf` if the file matches the installer’s copy byte for byte. Volume setup stops if a file at that path differs, even if only comments or formatting were changed. If another edit occupies the drop-in path while the installer is returning a saved copy, the installer reports where it kept that copy. An existing `99-emmc.conf` or a custom journal override can keep the journal in RAM. After reboot, the `findmnt` commands below should show no `system-logs` binds. They may return no rows or show other system mounts.
+Run the installer again and choose **Default eMMC**. It removes the project's mount configuration and its two journald drop-ins, leaving saved logs on the volume. Reboot to release the active binds. The `findmnt` commands below should then show no `system-logs` binds. They may return no rows or show other system mounts.
+
+### Journal configuration
+
+- `/etc/systemd/journald.conf.d/99-ugos-log-relocator.conf` sets the RAM defaults for every boot.
+- `/run/systemd/journald.conf.d/99-ugos-log-volume.conf` enables persistent storage for the current boot only. It disappears on reboot.
+
+The installer removes only drop-ins that match its own contents byte for byte. Volume setup stops if either file differs, even if only comments or formatting were changed. If another edit occupies a drop-in path while the installer is returning a saved copy, it reports where it kept that copy.
+
+Check [systemd's configuration precedence](https://freedesktop.org/software/systemd/man/latest/journald.conf.html) if you have custom overrides. A later `Storage=persistent` setting can cause writes to eMMC before the volume mounts. A legacy `99-emmc.conf` can keep the journal in RAM after restoring the defaults.
 
 ### Verify the log mounts
 
@@ -61,6 +81,16 @@ findmnt --mountpoint /var/ugreen/log
 sudo stat -Lc '%d:%i %n' /var/log "$volume/system-logs/var-log"
 sudo stat -Lc '%d:%i %n' /var/ugreen/log "$volume/system-logs/ugreen-log"
 ```
+
+### Verify persistent journal storage
+
+Look for `Persistent journal verified on the selected volume.` in `sudo journalctl -b -u ugos-ssd-logs.service`. To inspect the journal directly on the selected volume, use the same `volume` variable as above.
+
+```bash
+sudo journalctl --directory="$volume/system-logs/var-log/journal/$(cat /etc/machine-id)" --list-boots
+```
+
+After another boot with persistent logging, the list should include the previous boot if its entries are still within the journal's retention limits.
 
 ## AI disclosure
 
